@@ -1,0 +1,515 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>oxideMq - High-Performance Kafka Protocol Implementation</title>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <style>
+        :root {
+            --primary: #2563eb;
+            --primary-dark: #1d4ed8;
+            --secondary: #0f172a;
+            --accent: #8b5cf6;
+            --light: #f8fafc;
+            --dark: #0f172a;
+            --success: #10b981;
+            --warning: #f59e0b;
+            --danger: #ef4444;
+        }
+        
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        }
+        
+        body {
+            background-color: #0f172a;
+            color: #f8fafc;
+            line-height: 1.6;
+        }
+        
+        .container {
+            width: 90%;
+            max-width: 1200px;
+            margin: 0 auto;
+            padding: 0 20px;
+        }
+        
+        /* Header Styles */
+        header {
+            background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
+            padding: 1rem 0;
+            box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+            position: sticky;
+            top: 0;
+            z-index: 100;
+        }
+        
+        .navbar {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        
+        .logo {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            font-size: 1.8rem;
+            font-weight: 700;
+            color: #f8fafc;
+            text-decoration: none;
+        }
+        
+        .logo i {
+            color: var(--primary);
+        }
+        
+        .nav-links {
+            display: flex;
+            gap: 2rem;
+        }
+        
+        .nav-links a {
+            color: #cbd5e1;
+            text-decoration: none;
+            font-weight: 500;
+            transition: color 0.3s ease;
+        }
+        
+        .nav-links a:hover {
+            color: var(--primary);
+        }
+        
+        /* Hero Section */
+        .hero {
+            padding: 5rem 0;
+            background: radial-gradient(circle at top right, rgba(37, 99, 235, 0.15), transparent 40%),
+                        radial-gradient(circle at bottom left, rgba(139, 92, 246, 0.15), transparent 40%);
+        }
+        
+        .hero-content {
+            display: flex;
+            align-items: center;
+            gap: 3rem;
+        }
+        
+        .hero-text {
+            flex: 1;
+        }
+        
+        .hero-image {
+            flex: 1;
+            text-align: center;
+        }
+        
+        .hero h1 {
+            font-size: 3.5rem;
+            margin-bottom: 1rem;
+            background: linear-gradient(to right, #3b82f6, #8b5cf6);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            line-height: 1.2;
+        }
+        
+        .hero p {
+            font-size: 1.2rem;
+            color: #cbd5e1;
+            margin-bottom: 2rem;
+            max-width: 600px;
+        }
+        
+        .cta-button {
+            display: inline-block;
+            background: var(--primary);
+            color: white;
+            padding: 0.8rem 2rem;
+            border-radius: 50px;
+            text-decoration: none;
+            font-weight: 600;
+            transition: all 0.3s ease;
+            border: none;
+            cursor: pointer;
+            font-size: 1rem;
+        }
+        
+        .cta-button:hover {
+            background: var(--primary-dark);
+            transform: translateY(-2px);
+            box-shadow: 0 10px 20px rgba(37, 99, 235, 0.3);
+        }
+        
+        /* Features Section */
+        .features {
+            padding: 5rem 0;
+            background-color: #1e293b;
+        }
+        
+        .section-title {
+            text-align: center;
+            margin-bottom: 3rem;
+        }
+        
+        .section-title h2 {
+            font-size: 2.5rem;
+            margin-bottom: 1rem;
+        }
+        
+        .section-title p {
+            color: #94a3b8;
+            max-width: 600px;
+            margin: 0 auto;
+        }
+        
+        .features-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+            gap: 2rem;
+        }
+        
+        .feature-card {
+            background: rgba(30, 41, 59, 0.7);
+            border-radius: 12px;
+            padding: 2rem;
+            transition: transform 0.3s ease, box-shadow 0.3s ease;
+            border: 1px solid rgba(71, 85, 105, 0.3);
+        }
+        
+        .feature-card:hover {
+            transform: translateY(-10px);
+            box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.2);
+            border-color: var(--primary);
+        }
+        
+        .feature-icon {
+            font-size: 2.5rem;
+            color: var(--primary);
+            margin-bottom: 1rem;
+        }
+        
+        .feature-card h3 {
+            font-size: 1.5rem;
+            margin-bottom: 1rem;
+        }
+        
+        /* API Status Section */
+        .api-status {
+            padding: 5rem 0;
+        }
+        
+        .status-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+            gap: 1.5rem;
+        }
+        
+        .api-card {
+            background: rgba(30, 41, 59, 0.7);
+            border-radius: 12px;
+            padding: 1.5rem;
+            text-align: center;
+            border: 1px solid rgba(71, 85, 105, 0.3);
+        }
+        
+        .api-card h3 {
+            margin-bottom: 0.5rem;
+            color: var(--primary);
+        }
+        
+        .api-key {
+            font-size: 1.2rem;
+            font-weight: bold;
+            background: rgba(37, 99, 235, 0.2);
+            padding: 0.2rem 0.5rem;
+            border-radius: 4px;
+            display: inline-block;
+            margin-bottom: 0.5rem;
+        }
+        
+        .status-badge {
+            display: inline-block;
+            padding: 0.3rem 0.8rem;
+            border-radius: 20px;
+            font-size: 0.9rem;
+            font-weight: 600;
+        }
+        
+        .status-complete {
+            background: rgba(16, 185, 129, 0.2);
+            color: #10b981;
+        }
+        
+        /* Architecture Section */
+        .architecture {
+            padding: 5rem 0;
+            background-color: #0f172a;
+        }
+        
+        .architecture-content {
+            display: flex;
+            align-items: center;
+            gap: 3rem;
+        }
+        
+        .architecture-text {
+            flex: 1;
+        }
+        
+        .architecture-image {
+            flex: 1;
+            text-align: center;
+        }
+        
+        /* Footer */
+        footer {
+            background: #020617;
+            padding: 3rem 0;
+            text-align: center;
+        }
+        
+        .footer-content {
+            display: flex;
+            flex-direction: column;
+            gap: 1.5rem;
+        }
+        
+        .social-links {
+            display: flex;
+            justify-content: center;
+            gap: 1.5rem;
+        }
+        
+        .social-links a {
+            color: #94a3b8;
+            font-size: 1.5rem;
+            transition: color 0.3s ease;
+        }
+        
+        .social-links a:hover {
+            color: var(--primary);
+        }
+        
+        /* Responsive Design */
+        @media (max-width: 768px) {
+            .hero-content {
+                flex-direction: column;
+                text-align: center;
+            }
+            
+            .architecture-content {
+                flex-direction: column;
+            }
+            
+            .nav-links {
+                display: none;
+            }
+            
+            .hero h1 {
+                font-size: 2.5rem;
+            }
+        }
+    </style>
+</head>
+<body>
+    <!-- Header -->
+    <header>
+        <div class="container navbar">
+            <a href="#" class="logo">
+                <i class="fas fa-bolt"></i>
+                <span>oxideMq</span>
+            </a>
+            <nav class="nav-links">
+                <a href="#features">Features</a>
+                <a href="#api-status">API Status</a>
+                <a href="#architecture">Architecture</a>
+                <a href="#docs">Documentation</a>
+            </nav>
+        </div>
+    </header>
+
+    <!-- Hero Section -->
+    <section class="hero">
+        <div class="container hero-content">
+            <div class="hero-text">
+                <h1>oxideMq - High-Performance Kafka Protocol Implementation</h1>
+                <p>A Rust-based message broker that implements the complete Apache Kafka protocol with full support for all critical APIs. Built for performance, reliability, and ease of use.</p>
+                <a href="#docs" class="cta-button">View Documentation</a>
+            </div>
+            <div class="hero-image">
+                <i class="fas fa-rocket" style="font-size: 5rem; color: var(--primary);"></i>
+            </div>
+        </div>
+    </section>
+
+    <!-- Features Section -->
+    <section class="features" id="features">
+        <div class="container">
+            <div class="section-title">
+                <h2>Core Features</h2>
+                <p>Designed with performance and compatibility in mind</p>
+            </div>
+            <div class="features-grid">
+                <div class="feature-card">
+                    <div class="feature-icon">
+                        <i class="fas fa-plug"></i>
+                    </div>
+                    <h3>Kafka Protocol Compliance</h3>
+                    <p>Full implementation of Kafka wire protocol with all standard API keys for complete compatibility.</p>
+                </div>
+                <div class="feature-card">
+                    <div class="feature-icon">
+                        <i class="fas fa-bolt"></i>
+                    </div>
+                    <h3>Rust Performance</h3>
+                    <p>Built in Rust for zero-cost abstractions, memory safety, and high-performance operations.</p>
+                </div>
+                <div class="feature-card">
+                    <div class="feature-icon">
+                        <i class="fas fa-shield-alt"></i>
+                    </div>
+                    <h3>Production Ready</h3>
+                    <p>Designed for production use with robust error handling and scalability.</p>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- API Status Section -->
+    <section class="api-status" id="api-status">
+        <div class="container">
+            <div class="section-title">
+                <h2>Kafka API Implementation Status</h2>
+                <p>All critical Kafka APIs now supported</p>
+            </div>
+            <div class="status-grid">
+                <div class="api-card">
+                    <div class="api-key">API Key 4</div>
+                    <h3>LeaderAndIsr</h3>
+                    <p>Partition leadership assignment management</p>
+                    <span class="status-badge status-complete">Complete</span>
+                </div>
+                <div class="api-card">
+                    <div class="api-key">API Key 5</div>
+                    <h3>StopReplica</h3>
+                    <p>Replica stopping operations</p>
+                    <span class="status-badge status-complete">Complete</span>
+                </div>
+                <div class="api-card">
+                    <div class="api-key">API Key 6</div>
+                    <h3>UpdateMetadata</h3>
+                    <p>Cluster metadata updates</p>
+                    <span class="status-badge status-complete">Complete</span>
+                </div>
+                <div class="api-card">
+                    <div class="api-key">API Key 7</div>
+                    <h3>ControlledShutdown</h3>
+                    <p>Graceful broker shutdown operations</p>
+                    <span class="status-badge status-complete">Complete</span>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- Architecture Section -->
+    <section class="architecture" id="architecture">
+        <div class="container">
+            <div class="section-title">
+                <h2>System Architecture</h2>
+                <p>Modular design for scalability and maintainability</p>
+            </div>
+            <div class="architecture-content">
+                <div class="architecture-text">
+                    <h3>Three-Tier Architecture</h3>
+                    <ul style="margin: 1.5rem 0; list-style-type: none;">
+                        <li style="margin-bottom: 1rem;"><strong>Protocol Layer:</strong> Handles Kafka wire protocol encoding/decoding</li>
+                        <li style="margin-bottom: 1rem;"><strong>Broker Engine:</strong> Processes API requests and manages cluster state</li>
+                        <li style="margin-bottom: 1rem;"><strong>Cluster State:</strong> Maintains distributed state of topics and partitions</li>
+                    </ul>
+                    <p>The architecture follows clean separation of concerns with each layer having a specific responsibility.</p>
+                </div>
+                <div class="architecture-image">
+                    <img src="architecture.svg" alt="oxideMq Architecture" style="max-width: 100%; height: auto; border-radius: 8px;">
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- Documentation Section -->
+    <section class="api-status" id="docs">
+        <div class="container">
+            <div class="section-title">
+                <h2>Documentation & Resources</h2>
+                <p>Comprehensive guides and technical specifications</p>
+            </div>
+            <div class="status-grid">
+                <div class="api-card">
+                    <h3>Getting Started</h3>
+                    <p>Installation and basic usage guide</p>
+                    <a href="#" class="cta-button" style="margin-top: 1rem;">Read Guide</a>
+                </div>
+                <div class="api-card">
+                    <h3>Technical Docs</h3>
+                    <p>Detailed API specifications and architecture</p>
+                    <a href="#" class="cta-button" style="margin-top: 1rem;">View Docs</a>
+                </div>
+                <div class="api-card">
+                    <h3>API Reference</h3>
+                    <p>Complete reference for all implemented APIs</p>
+                    <a href="#" class="cta-button" style="margin-top: 1rem;">API Docs</a>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- Footer -->
+    <footer>
+        <div class="container footer-content">
+            <div class="logo">
+                <i class="fas fa-bolt"></i>
+                <span>oxideMq</span>
+            </div>
+            <p>High-performance Kafka protocol implementation in Rust</p>
+            <div class="social-links">
+                <a href="#"><i class="fab fa-github"></i></a>
+                <a href="#"><i class="fab fa-twitter"></i></a>
+                <a href="#"><i class="fab fa-discord"></i></a>
+            </div>
+            <p>&copy; 2026 oxideMq. All rights reserved.</p>
+        </div>
+    </footer>
+
+    <script>
+        // Smooth scrolling for navigation links
+        document.querySelectorAll('a[href^="#"]').forEach(anchor => {
+            anchor.addEventListener('click', function (e) {
+                e.preventDefault();
+                document.querySelector(this.getAttribute('href')).scrollIntoView({
+                    behavior: 'smooth'
+                });
+            });
+        });
+
+        // Simple animation on scroll
+        const observerOptions = {
+            root: null,
+            rootMargin: '0px',
+            threshold: 0.1
+        };
+
+        const observer = new IntersectionObserver((entries) => {
+            entries.forEach(entry => {
+                if (entry.isIntersecting) {
+                    entry.target.classList.add('visible');
+                }
+            });
+        }, observerOptions);
+
+        document.querySelectorAll('.feature-card, .api-card').forEach(card => {
+            observer.observe(card);
+        });
+    </script>
+</body>
+</html>

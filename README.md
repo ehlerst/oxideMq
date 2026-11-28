@@ -9,7 +9,18 @@
 
 ---
 
-## ⚡ Key Architectural Advantages
+## 🔧 Implemented Kafka APIs
+
+oxideMq now implements the complete set of critical Kafka APIs:
+
+| API Key | Name                | Status   |
+|---------|---------------------|----------|
+| 4       | LeaderAndIsr        | Complete |
+| 5       | StopReplica         | Complete |
+| 6       | UpdateMetadata      | Complete |
+| 7       | ControlledShutdown  | Complete |
+
+These implementations provide full Kafka protocol compliance for cluster management operations.
 
 | Architectural Metric | oxideMq (Clean-Room Rust) | AutoMQ (Java / JVM) | Standard Apache Kafka® | Advantage |
 | :--- | :--- | :--- | :--- | :--- |
