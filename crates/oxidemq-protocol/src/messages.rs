@@ -1087,6 +1087,12 @@ pub struct PartitionProduceData {
 
 impl PartitionProduceData {
     /// Returns the decompressed records payload if the batch is compressed.
+    /// Returns `true` if any Kafka RecordBatch v2 in `self.records` uses compression.
+    #[inline]
+    pub fn has_compressed_records(&self) -> bool {
+        has_compressed_record_batch(self.records.as_ref())
+    }
+
     pub fn decompressed_records(&self) -> Result<Bytes> {
         decompress_record_batch(&self.records)
     }
@@ -1098,16 +1104,43 @@ impl PartitionProduceData {
     }
 }
 
+/// Scans Kafka RecordBatch v2 headers without allocating to determine whether any batch is compressed.
+#[inline]
+#[optimize(speed)]
+pub fn has_compressed_record_batch(src: &[u8]) -> bool {
+    let mut cursor = 0;
+    while cursor + 61 <= src.len() {
+        if src[cursor + 16] != 2 {
+            break;
+        }
+        let raw_batch_len = i32::from_be_bytes(src[cursor + 8..cursor + 12].try_into().unwrap());
+        if raw_batch_len < 49 {
+            break;
+        }
+        let total_batch_size = 12usize.saturating_add(raw_batch_len as usize);
+        if cursor.saturating_add(total_batch_size) > src.len() {
+            break;
+        }
+        let attributes = i16::from_be_bytes(src[cursor + 21..cursor + 23].try_into().unwrap());
+        if CompressionCodec::from_attributes(attributes) != CompressionCodec::None {
+            return true;
+        }
+        cursor += total_batch_size;
+    }
+    false
+}
+
 /// Decompresses any compressed Kafka RecordBatch v2 within `batch_bytes`.
-/// If the batch is already uncompressed, returns the bytes unchanged.
+/// If all batches are uncompressed, returns a zero-copy clone without allocating.
+#[optimize(speed)]
 pub fn decompress_record_batch(batch_bytes: &Bytes) -> Result<Bytes> {
-    if batch_bytes.len() < 61 {
+    let src = batch_bytes.as_ref();
+    if src.len() < 61 || !has_compressed_record_batch(src) {
         return Ok(batch_bytes.clone());
     }
 
     let mut cursor = 0;
-    let mut out = BytesMut::new();
-    let src = batch_bytes.as_ref();
+    let mut out = BytesMut::with_capacity(src.len());
     let mut any_decompressed = false;
 
     while cursor + 61 <= src.len() {
@@ -5718,6 +5751,29 @@ mod tests {
         let mut read_buf = buf.freeze();
         let decoded = LeaveGroupResponse::decode(&mut read_buf, 1).unwrap();
         assert_eq!(decoded.error_code, KafkaErrorCode::None);
+    }
+
+    #[test]
+    fn test_uncompressed_record_batch_zero_copy_fast_path() {
+        let rec = Record::new(
+            0,
+            1000,
+            Some(Bytes::from_static(b"k")),
+            Some(Bytes::from(vec![0x5Au8; 16 * 1024])),
+        );
+        let uncompressed =
+            encode_record_batch_v2(0, std::slice::from_ref(&rec), CompressionCodec::None).unwrap();
+        assert!(!has_compressed_record_batch(&uncompressed));
+        let out = decompress_record_batch(&uncompressed).unwrap();
+        assert_eq!(out.as_ptr(), uncompressed.as_ptr());
+        assert_eq!(out.len(), uncompressed.len());
+
+        let compressed =
+            encode_record_batch_v2(0, std::slice::from_ref(&rec), CompressionCodec::Lz4).unwrap();
+        assert!(has_compressed_record_batch(&compressed));
+        let decompressed = decompress_record_batch(&compressed).unwrap();
+        assert_ne!(decompressed.as_ptr(), compressed.as_ptr());
+        assert!(!has_compressed_record_batch(&decompressed));
     }
 
     #[test]
