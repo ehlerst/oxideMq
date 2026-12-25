@@ -85,9 +85,10 @@ impl S3Stream {
     }
 
     /// Appends a payload to the stream, advancing the watermark by `record_count`.
+    #[optimize(speed)]
     pub fn append_with_count(&self, payload: Bytes, record_count: i64) -> Result<i64> {
         let count = record_count.max(1);
-        let offset = self.next_offset.fetch_add(count, Ordering::SeqCst);
+        let offset = self.next_offset.fetch_add(count, Ordering::AcqRel);
 
         // Durability: write to WAL
         self.wal.append(self.stream_id, offset, &payload)?;
@@ -100,6 +101,8 @@ impl S3Stream {
 
     /// Appends a payload to the stream.
     /// Acknowledged as soon as it is committed to the WAL, and placed in the LogCache for instant tail reads.
+    #[inline]
+    #[optimize(speed)]
     pub fn append(&self, payload: Bytes) -> Result<i64> {
         self.append_with_count(payload, 1)
     }
@@ -108,6 +111,7 @@ impl S3Stream {
     /// 1. Tries Tier 1 LogCache (< 200 µs fast path).
     /// 2. If missed, tries Tier 2 BlockCache.
     /// 3. If missed, fetches object from S3 / ObjectStorage and populates BlockCache.
+    #[optimize(speed)]
     pub fn fetch(&self, start_offset: i64, max_bytes: usize) -> Result<Vec<(i64, Bytes)>> {
         let current_start = self.start_offset.load(Ordering::Relaxed);
         let next_off = self.next_offset.load(Ordering::Relaxed);

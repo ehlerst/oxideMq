@@ -27,6 +27,7 @@ impl MemoryWal {
     }
 
     /// Read records for a given stream starting from `start_offset` up to `max_bytes`.
+    #[optimize(speed)]
     pub fn read_stream(
         &self,
         stream_id: u64,
@@ -104,8 +105,9 @@ impl MemoryWal {
 }
 
 impl WalEngine for MemoryWal {
+    #[optimize(speed)]
     fn append(&self, stream_id: u64, offset: i64, data: &[u8]) -> Result<u64> {
-        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let record = WalRecord::new(seq, stream_id, offset, Bytes::copy_from_slice(data));
 
         {

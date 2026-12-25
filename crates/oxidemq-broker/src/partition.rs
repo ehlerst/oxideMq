@@ -21,11 +21,14 @@ pub struct Partition {
     aborted_txns: Arc<RwLock<Vec<(i64, i64)>>>,
 }
 
+#[optimize(speed)]
 fn patch_record_batches(records: Bytes, base_offset: i64) -> (Bytes, i64) {
-    if records.len() < 21 {
+    if records.len() < 21 || records[16] != 2 {
         return (records, 1);
     }
-    let mut buf = BytesMut::from(records.as_ref());
+    let mut buf = records
+        .try_into_mut()
+        .unwrap_or_else(|r| BytesMut::from(r.as_ref()));
     let mut cursor = 0;
     let mut current_offset = base_offset;
 
@@ -78,6 +81,7 @@ impl Partition {
 
     /// Appends incoming batch records to the partition's underlying S3Stream.
     /// Returns `(base_offset, log_append_time_ms)`.
+    #[optimize(speed)]
     pub fn append_records(&self, records: Bytes) -> Result<(i64, i64)> {
         let _guard = self.append_lock.lock();
         let base_offset = self.stream.next_offset();
@@ -103,6 +107,7 @@ impl Partition {
     /// Appends incoming batch records with Kafka idempotent producer semantics.
     /// Deduplicates previously processed sequence numbers and verifies strict ordering.
     /// Returns `(base_offset, log_append_time_ms, is_duplicate)`.
+    #[optimize(speed)]
     pub fn append_idempotent(
         &self,
         producer_id: i64,
@@ -147,6 +152,7 @@ impl Partition {
     }
 
     /// Fetches records starting at `fetch_offset` up to `max_bytes`.
+    #[optimize(speed)]
     pub fn read_records(&self, fetch_offset: i64, max_bytes: usize) -> Result<Vec<(i64, Bytes)>> {
         self.stream.fetch(fetch_offset, max_bytes)
     }

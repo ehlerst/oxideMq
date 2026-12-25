@@ -26,10 +26,11 @@ Always protect these headline characteristics when making changes:
 ## 2. Toolchain & Rust 1.101.0 Conventions
 
 - **Rust Version**: **1.101.0**, pinned in `rust-toolchain.toml`, declared as `rust-version = "1.101.0"` in `[workspace.package]` (inherited by all workspace crates), and enforced across all GitHub Actions workflows. Do not introduce nightly-only `#![feature(...)]` gates.
-- **Per-Function Optimizations & Hardware Intrinsics (Rust 1.101.0)**:
-  - Use `#[optimize(speed)]` on hot data-plane paths: CRC32C & aligned buffer copies (`oxidemq-core/src/bytes_util.rs`), WAL framing (`oxidemq-wal/src/frame.rs`), Kafka TCP codec/headers/varint parser (`oxidemq-protocol`), `LogCache`/`BlockCache` (`oxidemq-s3stream`), `ChaosEngine::check_fault`, and `BrokerEngine` request/frame dispatch (`oxidemq-broker/src/handler.rs`).
-  - Use `#[optimize(size)]` on cold startup, CLI, TLS certificate setup, and Admin HTTP handlers (`oxidemq-server/src/main.rs`, `tls.rs`, `admin.rs`).
+- **Speed-First Optimizations & Hardware Intrinsics (Rust 1.101.0)**:
+  - **Prioritize runtime throughput and tail latency over binary size.** Do not annotate runtime paths with `#[optimize(size)]`.
+  - Use `#[optimize(speed)]` on hot data-plane paths: CRC32C & aligned buffer copies (`oxidemq-core/src/bytes_util.rs`), WAL framing & `MemoryWal` (`oxidemq-wal`), Kafka TCP codec/headers/varint parser (`oxidemq-protocol`), `LogCache`/`BlockCache`/`S3Stream` (`oxidemq-s3stream`), `Partition`, `ClusterState`, `ChaosEngine::check_fault`, and `BrokerEngine` request/frame/connection dispatch (`oxidemq-broker`).
   - Use `#[inline]` on hot `async fn` entrypoints (`BrokerEngine::process_connection`), which Rust 1.101.0 applies to the generated `poll` method.
+  - Keep `BrokerEngine::process_connection` and `handle_connection_frame_into` zero-copy / buffer-reusing (`BytesMut` + `read_buf`, in-place 4-byte length prefix patching) and `Partition::patch_record_batches` zero-copy via `Bytes::try_into_mut` with early non-v2 bypass.
   - `oxidemq-core/src/bytes_util.rs` leverages Rust 1.101.0's `#[inline(always)]` + `#[target_feature]` support for hardware-accelerated SSE4.2 (`x86_64`) and ARMv8 CRC (`aarch64`) CRC32C checksums with runtime feature detection and a compile-time Slicing-by-8 fallback.
 - **Supply-Chain Cooldown**: `.cargo/config.toml` sets `[registry] global-min-publish-age = "3 days"` (Cargo 1.100+ / RFC 3923) so `cargo update` ignores newly published crate versions until they have aged 3 days.
 - **Release Profile (`Cargo.toml`)**:

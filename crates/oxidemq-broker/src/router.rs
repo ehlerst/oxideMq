@@ -67,6 +67,8 @@ impl ClusterState {
     }
 
     /// Retrieves an existing partition or automatically provisions one backed by a new S3Stream.
+    #[inline]
+    #[optimize(speed)]
     pub fn get_or_create_partition(&self, tp: &TopicPartition) -> Arc<Partition> {
         let read_guard = self.partitions.read();
         if let Some(p) = read_guard.get(tp) {
@@ -94,6 +96,8 @@ impl ClusterState {
         partition
     }
 
+    #[inline]
+    #[optimize(speed)]
     pub fn get_partition(&self, tp: &TopicPartition) -> Option<Arc<Partition>> {
         self.partitions.read().get(tp).cloned()
     }

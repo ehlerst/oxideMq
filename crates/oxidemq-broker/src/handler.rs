@@ -148,8 +148,20 @@ impl BrokerEngine {
         body: &mut Bytes,
     ) -> Result<BytesMut> {
         let mut out = BytesMut::with_capacity(1024);
+        self.handle_connection_request_into(session, header, body, &mut out)?;
+        Ok(out)
+    }
+
+    #[optimize(speed)]
+    fn handle_connection_request_into(
+        &self,
+        session: &mut ConnectionAuthState,
+        header: &RequestHeader,
+        body: &mut Bytes,
+        out: &mut BytesMut,
+    ) -> Result<()> {
         let resp_header = ResponseHeader::new(header.correlation_id);
-        resp_header.encode(&mut out);
+        resp_header.encode(out);
 
         // Security check: if SASL is required and connection is not authenticated, reject non-auth requests
         if self.authenticator.is_sasl_required()
@@ -171,7 +183,7 @@ impl BrokerEngine {
             ApiKey::ApiVersions => {
                 let _req = ApiVersionsRequest::decode(body, header.api_version)?;
                 let resp = ApiVersionsResponse::default_supported();
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::SaslHandshake => {
                 let req = SaslHandshakeRequest::decode(body, header.api_version)?;
@@ -193,7 +205,7 @@ impl BrokerEngine {
                     error_code,
                     enabled_mechanisms,
                 };
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::SaslAuthenticate => {
                 let req = SaslAuthenticateRequest::decode(body, header.api_version)?;
@@ -209,7 +221,7 @@ impl BrokerEngine {
                                 auth_bytes: Bytes::new(),
                                 session_lifetime_ms: 0,
                             };
-                            resp.encode(&mut out, header.api_version);
+                            resp.encode(out, header.api_version);
                         }
                         Err(err) => {
                             *session = ConnectionAuthState::Failed;
@@ -219,7 +231,7 @@ impl BrokerEngine {
                                 auth_bytes: Bytes::new(),
                                 session_lifetime_ms: 0,
                             };
-                            resp.encode(&mut out, header.api_version);
+                            resp.encode(out, header.api_version);
                         }
                     },
                     ConnectionAuthState::HandshakeReceived {
@@ -237,7 +249,7 @@ impl BrokerEngine {
                                     auth_bytes: Bytes::from(server_first),
                                     session_lifetime_ms: 0,
                                 };
-                                resp.encode(&mut out, header.api_version);
+                                resp.encode(out, header.api_version);
                             }
                             Err(err) => {
                                 *session = ConnectionAuthState::Failed;
@@ -249,7 +261,7 @@ impl BrokerEngine {
                                     auth_bytes: Bytes::new(),
                                     session_lifetime_ms: 0,
                                 };
-                                resp.encode(&mut out, header.api_version);
+                                resp.encode(out, header.api_version);
                             }
                         }
                     }
@@ -269,7 +281,7 @@ impl BrokerEngine {
                                             auth_bytes: Bytes::from(server_final),
                                             session_lifetime_ms: 0,
                                         };
-                                        resp.encode(&mut out, header.api_version);
+                                        resp.encode(out, header.api_version);
                                     }
                                     Err(err) => {
                                         *session = ConnectionAuthState::Failed;
@@ -281,7 +293,7 @@ impl BrokerEngine {
                                             auth_bytes: Bytes::new(),
                                             session_lifetime_ms: 0,
                                         };
-                                        resp.encode(&mut out, header.api_version);
+                                        resp.encode(out, header.api_version);
                                     }
                                 }
                             }
@@ -293,7 +305,7 @@ impl BrokerEngine {
                                     auth_bytes: Bytes::new(),
                                     session_lifetime_ms: 0,
                                 };
-                                resp.encode(&mut out, header.api_version);
+                                resp.encode(out, header.api_version);
                             }
                         }
                     }
@@ -306,7 +318,7 @@ impl BrokerEngine {
                             auth_bytes: Bytes::new(),
                             session_lifetime_ms: 0,
                         };
-                        resp.encode(&mut out, header.api_version);
+                        resp.encode(out, header.api_version);
                     }
                 }
             }
@@ -328,7 +340,7 @@ impl BrokerEngine {
                         topic.partitions.clear();
                     }
                 }
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::LeaderAndIsr => {
                 // TODO: Implement LeaderAndIsr handling logic
@@ -342,7 +354,7 @@ impl BrokerEngine {
                 // - Update partition leadership information in cluster state
                 // - Handle offline replicas
                 let resp = LeaderAndIsrResponse::new(KafkaErrorCode::None);
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::StopReplica => {
                 // TODO: Implement StopReplica handling logic
@@ -358,7 +370,7 @@ impl BrokerEngine {
                 // - Process stop replica requests for specified partitions
                 // - Update partition state accordingly
                 let resp = StopReplicaResponse::new(KafkaErrorCode::None, partition_errors);
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::UpdateMetadata => {
                 // TODO: Implement UpdateMetadata handling logic
@@ -372,7 +384,7 @@ impl BrokerEngine {
                 // - Validate the controller ID and epoch
                 // - Process metadata updates for brokers and topics
                 let resp = UpdateMetadataResponse::new(KafkaErrorCode::None);
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::ControlledShutdown => {
                 // TODO: Implement ControlledShutdown handling logic
@@ -390,7 +402,7 @@ impl BrokerEngine {
                     KafkaErrorCode::None,
                     Vec::new(), // remaining_brokers - would be set from actual shutdown state
                 );
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::Produce => {
                 let req = ProduceRequest::decode(body, header.api_version)?;
@@ -479,7 +491,7 @@ impl BrokerEngine {
                     responses: topic_responses,
                     throttle_time_ms: 0,
                 };
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::Fetch => {
                 let req = FetchRequest::decode(body, header.api_version)?;
@@ -596,7 +608,7 @@ impl BrokerEngine {
                     error_code: KafkaErrorCode::None,
                     responses: topic_responses,
                 };
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::FindCoordinator => {
                 let req = FindCoordinatorRequest::decode(body, header.api_version)?;
@@ -642,7 +654,7 @@ impl BrokerEngine {
                     host,
                     port,
                 };
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::ListOffsets => {
                 let req = ListOffsetsRequest::decode(body, header.api_version)?;
@@ -695,7 +707,7 @@ impl BrokerEngine {
                     throttle_time_ms: 0,
                     topics: topic_responses,
                 };
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::OffsetCommit => {
                 let req = OffsetCommitRequest::decode(body, header.api_version)?;
@@ -738,7 +750,7 @@ impl BrokerEngine {
                     throttle_time_ms: 0,
                     topics: topic_responses,
                 };
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::OffsetFetch => {
                 let req = OffsetFetchRequest::decode(body, header.api_version)?;
@@ -755,7 +767,7 @@ impl BrokerEngine {
                         topics: Vec::new(),
                         error_code: KafkaErrorCode::GroupAuthorizationFailed,
                     };
-                    resp.encode(&mut out, header.api_version);
+                    resp.encode(out, header.api_version);
                 } else {
                     let mut topic_responses = Vec::new();
 
@@ -788,7 +800,7 @@ impl BrokerEngine {
                         topics: topic_responses,
                         error_code: KafkaErrorCode::None,
                     };
-                    resp.encode(&mut out, header.api_version);
+                    resp.encode(out, header.api_version);
                 }
             }
             ApiKey::Heartbeat => {
@@ -813,7 +825,7 @@ impl BrokerEngine {
                     throttle_time_ms: 0,
                     error_code: err,
                 };
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::LeaveGroup => {
                 let req = LeaveGroupRequest::decode(body, header.api_version)?;
@@ -834,7 +846,7 @@ impl BrokerEngine {
                     throttle_time_ms: 0,
                     error_code: err,
                 };
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::InitProducerId => {
                 let req = InitProducerIdRequest::decode(body, header.api_version)?;
@@ -868,7 +880,7 @@ impl BrokerEngine {
                     producer_id,
                     producer_epoch,
                 };
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::AddPartitionsToTxn => {
                 let req = AddPartitionsToTxnRequest::decode(body, header.api_version)?;
@@ -920,7 +932,7 @@ impl BrokerEngine {
                     throttle_time_ms: 0,
                     errors: topic_results,
                 };
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::AddOffsetsToTxn => {
                 let req = AddOffsetsToTxnRequest::decode(body, header.api_version)?;
@@ -949,7 +961,7 @@ impl BrokerEngine {
                     throttle_time_ms: 0,
                     error_code,
                 };
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::EndTxn => {
                 let req = EndTxnRequest::decode(body, header.api_version)?;
@@ -979,7 +991,7 @@ impl BrokerEngine {
                     throttle_time_ms: 0,
                     error_code,
                 };
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::DescribeAcls => {
                 let req = DescribeAclsRequest::decode(body, header.api_version)?;
@@ -1006,7 +1018,7 @@ impl BrokerEngine {
                     error_message,
                     resources,
                 };
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::CreateAcls => {
                 let req = CreateAclsRequest::decode(body, header.api_version)?;
@@ -1032,7 +1044,7 @@ impl BrokerEngine {
                     throttle_time_ms: 0,
                     results,
                 };
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::DeleteAcls => {
                 let req = DeleteAclsRequest::decode(body, header.api_version)?;
@@ -1059,7 +1071,7 @@ impl BrokerEngine {
                     throttle_time_ms: 0,
                     filter_results,
                 };
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::CreateTopics => {
                 let req = CreateTopicsRequest::decode(body, header.api_version)?;
@@ -1181,7 +1193,7 @@ impl BrokerEngine {
                     throttle_time_ms: 0,
                     topics: results,
                 };
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::DeleteTopics => {
                 let req = DeleteTopicsRequest::decode(body, header.api_version)?;
@@ -1230,7 +1242,7 @@ impl BrokerEngine {
                     throttle_time_ms: 0,
                     responses: results,
                 };
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::DescribeConfigs => {
                 let req = DescribeConfigsRequest::decode(body, header.api_version)?;
@@ -1335,7 +1347,7 @@ impl BrokerEngine {
                     throttle_time_ms: 0,
                     results,
                 };
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::AlterConfigs => {
                 let req = AlterConfigsRequest::decode(body, header.api_version)?;
@@ -1452,7 +1464,7 @@ impl BrokerEngine {
                     throttle_time_ms: 0,
                     responses,
                 };
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::ListGroups => {
                 let _req = ListGroupsRequest::decode(body, header.api_version)?;
@@ -1483,7 +1495,7 @@ impl BrokerEngine {
                     error_code,
                     groups,
                 };
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::DescribeGroups => {
                 let req = DescribeGroupsRequest::decode(body, header.api_version)?;
@@ -1526,7 +1538,7 @@ impl BrokerEngine {
                     throttle_time_ms: 0,
                     groups: results,
                 };
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::DeleteGroups => {
                 let req = DeleteGroupsRequest::decode(body, header.api_version)?;
@@ -1570,7 +1582,7 @@ impl BrokerEngine {
                     throttle_time_ms: 0,
                     results,
                 };
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::DeleteRecords => {
                 let req = DeleteRecordsRequest::decode(body, header.api_version)?;
@@ -1630,7 +1642,7 @@ impl BrokerEngine {
                     throttle_time_ms: 0,
                     topics: topic_results,
                 };
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             ApiKey::CreatePartitions => {
                 let req = CreatePartitionsRequest::decode(body, header.api_version)?;
@@ -1700,7 +1712,7 @@ impl BrokerEngine {
                     throttle_time_ms: 0,
                     results,
                 };
-                resp.encode(&mut out, header.api_version);
+                resp.encode(out, header.api_version);
             }
             _ => {
                 return Err(OxideMqError::Protocol(format!(
@@ -1710,7 +1722,7 @@ impl BrokerEngine {
             }
         }
 
-        Ok(out)
+        Ok(())
     }
 
     /// Handles a raw 4-byte length-prefixed frame.
@@ -1728,8 +1740,20 @@ impl BrokerEngine {
     pub fn handle_connection_frame(
         &self,
         session: &mut ConnectionAuthState,
-        mut frame: Bytes,
+        frame: Bytes,
     ) -> Result<BytesMut> {
+        let mut out = BytesMut::with_capacity(1028);
+        self.handle_connection_frame_into(session, frame, &mut out)?;
+        Ok(out)
+    }
+
+    #[optimize(speed)]
+    fn handle_connection_frame_into(
+        &self,
+        session: &mut ConnectionAuthState,
+        mut frame: Bytes,
+        out: &mut BytesMut,
+    ) -> Result<()> {
         let header = RequestHeader::decode(&mut frame)?;
         trace!(
             "Received Kafka request api_key={:?} version={} corr_id={}",
@@ -1738,50 +1762,69 @@ impl BrokerEngine {
             header.correlation_id
         );
 
-        let response_payload = self.handle_connection_request(session, &header, &mut frame)?;
-        let mut framed = BytesMut::with_capacity(response_payload.len() + 4);
-        framed.put_i32(response_payload.len() as i32);
-        framed.put_slice(&response_payload);
-        Ok(framed)
+        let start = out.len();
+        out.put_i32(0);
+        self.handle_connection_request_into(session, &header, &mut frame, out)?;
+        let payload_len = (out.len() - start - 4) as i32;
+        out[start..start + 4].copy_from_slice(&payload_len.to_be_bytes());
+        Ok(())
     }
 
     /// Processes an incoming TCP client connection stream until EOF or error.
     #[inline]
+    #[optimize(speed)]
     pub async fn process_connection<S>(&self, mut stream: S) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let mut session = ConnectionAuthState::Unauthenticated;
+        let mut read_buf = BytesMut::with_capacity(4096);
+        let mut write_buf = BytesMut::with_capacity(4096);
         loop {
-            // Read 4-byte frame length prefix
-            let frame_len = match stream.read_i32().await {
-                Ok(len) => len as usize,
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    debug!("Client disconnected");
-                    break;
+            while read_buf.len() < 4 {
+                let n = stream.read_buf(&mut read_buf).await?;
+                if n == 0 {
+                    if read_buf.is_empty() {
+                        debug!("Client disconnected");
+                        return Ok(());
+                    }
+                    return Err(OxideMqError::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "Unexpected EOF while reading frame length",
+                    )));
                 }
-                Err(e) => return Err(OxideMqError::Io(e)),
-            };
-
-            if frame_len == 0 || frame_len > 64 * 1024 * 1024 {
-                return Err(OxideMqError::Protocol(format!(
-                    "Invalid frame length: {}",
-                    frame_len
-                )));
             }
 
-            let mut frame_buf = vec![0u8; frame_len];
-            stream.read_exact(&mut frame_buf).await?;
+            let raw_len = i32::from_be_bytes([read_buf[0], read_buf[1], read_buf[2], read_buf[3]]);
+            if raw_len <= 0 || (raw_len as usize) > 64 * 1024 * 1024 {
+                return Err(OxideMqError::Protocol(format!(
+                    "Invalid frame length: {}",
+                    raw_len
+                )));
+            }
+            let frame_len = raw_len as usize;
+            read_buf.advance(4);
 
-            let response_frame =
-                match self.handle_connection_frame(&mut session, Bytes::from(frame_buf)) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        error!("Error handling Kafka frame: {:?}", e);
-                        return Err(e);
+            if read_buf.len() < frame_len {
+                read_buf.reserve(frame_len - read_buf.len());
+                while read_buf.len() < frame_len {
+                    let n = stream.read_buf(&mut read_buf).await?;
+                    if n == 0 {
+                        return Err(OxideMqError::Io(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "Unexpected EOF while reading Kafka frame",
+                        )));
                     }
-                };
-            stream.write_all(&response_frame).await?;
+                }
+            }
+
+            let frame = read_buf.split_to(frame_len).freeze();
+            write_buf.clear();
+            if let Err(e) = self.handle_connection_frame_into(&mut session, frame, &mut write_buf) {
+                error!("Error handling Kafka frame: {:?}", e);
+                return Err(e);
+            }
+            stream.write_all(&write_buf).await?;
             stream.flush().await?;
 
             if matches!(session, ConnectionAuthState::Failed) {
