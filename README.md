@@ -7,6 +7,8 @@
 [![Docker Image](https://img.shields.io/badge/docker-ehlers320%2Foxidemq-blue?logo=docker)](https://hub.docker.com/r/ehlers320/oxidemq)
 [![License](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-green)](LICENSE-APACHE)
 
+📖 **[Documentation](https://ehlerst.github.io/oxideMq/)** · 🐳 **[Docker Hub](https://hub.docker.com/r/ehlers320/oxidemq)** · 📋 **[API Status](docs/api-status.md)**
+
 ---
 
 ## 🔧 Implemented Kafka APIs

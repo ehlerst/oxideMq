@@ -2,6 +2,7 @@
 name = "oxidemq-benchmarks"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 
@@ -17,9 +18,11 @@ rustls = { workspace = true }
 bytes = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
+clap = { workspace = true }
+
+[dev-dependencies]
 criterion = { workspace = true }
 tempfile = { workspace = true }
-clap = { workspace = true }
 
 [[bin]]
 name = "oxidemq-bench"

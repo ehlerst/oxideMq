@@ -166,6 +166,7 @@ enum Commands {
     },
 }
 
+#[optimize(size)]
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
@@ -217,6 +218,7 @@ impl From<&Cli> for ServerOptions {
     }
 }
 
+#[optimize(size)]
 async fn run_cli_command(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Some(Commands::Status { addr }) => {
@@ -310,6 +312,7 @@ async fn run_cli_command(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[optimize(size)]
 async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error>> {
     let ServerOptions {
         host,
@@ -587,6 +590,7 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
+#[optimize(size)]
 async fn http_get(addr: &str, path: &str) -> Result<String, Box<dyn std::error::Error>> {
     let mut stream = TcpStream::connect(addr).await?;
     let req = format!(
@@ -606,6 +610,7 @@ async fn http_get(addr: &str, path: &str) -> Result<String, Box<dyn std::error::
     }
 }
 
+#[optimize(size)]
 async fn http_post(
     addr: &str,
     path: &str,

@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>oxideMq — Diskless Apache Kafka® Broker on S3 in Pure Rust</title>
+  <meta name="description" content="oxideMq is an ultra-fast, diskless Apache Kafka wire-compatible streaming broker written in 100% pure Rust. Streams directly to Amazon S3 with <5 MiB idle RAM, zero GC pauses, embedded Schema Registry, and Docker Testcontainers support." />
+  <meta name="keywords" content="oxideMq, Rust Kafka broker, diskless Kafka, S3 streaming broker, AutoMQ alternative, Apache Kafka wire compatible Rust, Kafka Testcontainers Rust, Confluent Schema Registry Rust, S3Stream WAL" />
+  <meta name="robots" content="index, follow" />
+  <link rel="canonical" href="https://ehlerst.github.io/oxideMq/" />
+  <link rel="sitemap" type="application/xml" title="Sitemap" href="https://ehlerst.github.io/oxideMq/sitemap.xml" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b0f17'/%3E%3Ccircle cx='16' cy='16' r='8' fill='%23f97316'/%3E%3C/svg%3E" />
+
+  <!-- Open Graph -->
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="oxideMq" />
+  <meta property="og:title" content="oxideMq — Diskless Apache Kafka® Broker on S3 in Pure Rust" />
+  <meta property="og:description" content="100% pure Rust Kafka wire-compatible broker backed by S3Stream. ~4.78 MiB idle RSS, 2.42 µs cold start, 1.19M+ rec/s, zero GC pauses, and 26.6 MB multi-arch Docker image." />
+  <meta property="og:url" content="https://ehlerst.github.io/oxideMq/" />
+
+  <!-- Twitter Card -->
+  <meta name="twitter:card" content="summary" />
+  <meta name="twitter:title" content="oxideMq — Diskless Apache Kafka® Broker on S3 in Pure Rust" />
+  <meta name="twitter:description" content="Zero-GC, S3-backed Apache Kafka wire-compatible broker in Rust (<5 MiB RSS) with built-in Schema Registry, Admin Web UI, and Testcontainers support." />
+
+  <link rel="stylesheet" href="styles.css" />
+
+  <!-- Structured Data: SoftwareApplication + FAQPage -->
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "name": "oxideMq",
+        "operatingSystem": "Linux",
+        "applicationCategory": "DeveloperApplication",
+        "softwareVersion": "0.1.0",
+        "license": "https://www.apache.org/licenses/LICENSE-2.0",
+        "url": "https://ehlerst.github.io/oxideMq/",
+        "codeRepository": "https://github.com/ehlerst/oxideMq",
+        "programmingLanguage": "Rust",
+        "description": "Ultra-fast, zero-overhead, diskless Apache Kafka wire-compatible message broker written in 100% pure Rust with S3Stream storage, hardware CRC32C WAL, Confluent Schema Registry v1, and Docker Testcontainers support.",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        }
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "Is oxideMq wire-compatible with standard Apache Kafka clients?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. oxideMq implements the Kafka binary wire protocol in pure Rust using zero-copy BytesMut framing, including Produce, Fetch, Metadata, ApiVersions, consumer group coordination, transactions, SASL/ACLs, and cluster controller APIs (LeaderAndIsr, StopReplica, UpdateMetadata, ControlledShutdown), verified with the official Apache Kafka Java client Testcontainers suite."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How does oxideMq compare to AutoMQ and JVM Apache Kafka?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "In 2.5GbE head-to-head benchmarks against AutoMQ 3.9.1, oxideMq uses ~4.98 MiB idle RSS (versus ~11.68 GiB for AutoMQ), boots and becomes partition-ready in 178 ms (versus 13.4 s), has zero JVM garbage collection pauses, and ships in a compact multi-arch Docker image."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Can I use oxideMq with Docker and Testcontainers?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. Multi-arch linux/amd64 and linux/arm64 Docker images are published as ehlers320/oxidemq:latest, and first-class Testcontainers helpers are included for both Java (JUnit 5 OxideMqContainer) and Rust (testcontainers crate)."
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a class="brand" href="#top">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span>oxideMq</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a href="#architecture">Architecture</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#kafka-apis">Kafka APIs</a>
+        <a href="#quickstart">Quickstart</a>
+        <a href="#testcontainers">Testcontainers</a>
+        <a href="#faq">FAQ</a>
+        <a href="https://github.com/ehlerst/oxideMq" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <div class="container">
+      <section class="hero">
+        <div class="badge-row">
+          <span class="badge">Rust 1.101.0</span>
+          <span class="badge secondary">Apache Kafka® Wire-Compatible</span>
+          <span class="badge secondary">S3Stream + WAL</span>
+          <span class="badge secondary">Apache-2.0 OR MIT</span>
+        </div>
+        <h1>Diskless Apache Kafka® on S3 in 100% Pure Rust</h1>
+        <p>
+          <strong>oxideMq</strong> is an ultra-fast, zero-GC streaming broker that implements the Apache Kafka® binary
+          wire protocol and decouples compute from storage via S3Stream object storage and a hardware-CRC Write-Ahead Log.
+          Includes built-in TLS, SASL/ACLs, Confluent Schema Registry v1, Chaos Fault Injection, and an embedded Admin Web UI.
+        </p>
+        <div class="cta-row">
+          <a class="btn primary" href="#quickstart">Run with Docker</a>
+          <a class="btn" href="https://hub.docker.com/r/ehlers320/oxidemq" target="_blank" rel="noopener">Docker Hub</a>
+          <a class="btn" href="https://github.com/ehlerst/oxideMq" target="_blank" rel="noopener">View on GitHub</a>
+        </div>
+
+        <div class="stats-grid">
+          <div class="stat-card">
+            <div class="stat-value">4.78 MiB</div>
+            <div class="stat-label">Idle resident memory (RSS) — zero JVM heap</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-value">2.42 µs</div>
+            <div class="stat-label">Storage &amp; state engine cold start latency</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-value">1.19M+ rec/s</div>
+            <div class="stat-label">100-partition pipeline saturation (p99 &lt; 0.35 ms)</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-value">0 ms GC</div>
+            <div class="stat-label">Deterministic RAII memory with zero stop-the-world pauses</div>
+          </div>
+        </div>
+      </section>
+
+      <section id="architecture">
+        <h2>Decoupled S3Stream Architecture</h2>
+        <p class="section-lead">
+          Rather than relying on local disk replication or a multi-gigabyte JVM runtime, <code>oxideMq</code> pairs a
+          zero-copy <code>BytesMut</code> Kafka protocol framer with a group-commit WAL, dual-tier LogCache/BlockCache,
+          and asynchronous S3 object streaming.
+        </p>
+        <div class="card-grid">
+          <div class="card">
+            <h3>Zero-Copy Wire Protocol</h3>
+            <p><code>oxidemq-protocol</code> parses Kafka request headers in ~7.09 ns and encodes fetch/produce frames without JNI or JVM reflection overhead.</p>
+          </div>
+          <div class="card">
+            <h3>S3Stream &amp; Dual-Tier Cache</h3>
+            <p><code>oxidemq-s3stream</code> streams record batches to Amazon S3 (or S3-compatible storage like RustStack) while serving hot tail reads from LogCache in ~40 ns.</p>
+          </div>
+          <div class="card">
+            <h3>Batteries-Included Daemon</h3>
+            <p>Single standalone binary serving Kafka PLAINTEXT (<code>9092</code>), SSL/TLS (<code>9093</code>), Confluent Schema Registry v1 (<code>8081</code>), and Admin/Web UI (<code>8082</code>).</p>
+          </div>
+        </div>
+
+        <figure class="arch-figure">
+          <img src="architecture.svg" alt="oxideMq modular architecture diagram showing Protocol Layer, Broker Engine, WAL, and S3Stream storage" />
+        </figure>
+      </section>
+
+      <section id="benchmarks">
+        <h2>Head-to-Head 2.5GbE Benchmarks</h2>
+        <p class="section-lead">
+          Measured over a dedicated 2.5GbE physical link with the official Apache Kafka 3.9.1 Java producer benchmark
+          (<code>10,000 × 1 KiB</code> records, <code>acks=1</code>, <code>linger.ms=5</code>) backed by S3 object storage.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Metric</th>
+                <th>oxideMq (Pure Rust)</th>
+                <th>AutoMQ 3.9.1 (JVM)</th>
+                <th>Advantage</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Idle Memory (RSS)</strong></td>
+                <td><strong>4.98 MiB</strong></td>
+                <td>11,960 MiB (11.68 GiB)</td>
+                <td>&gt; 2,400× lower memory</td>
+              </tr>
+              <tr>
+                <td><strong>Peak Memory Under Load</strong></td>
+                <td><strong>66.3 MiB</strong></td>
+                <td>12,134 MiB (11.85 GiB)</td>
+                <td>&gt; 180× lower active memory</td>
+              </tr>
+              <tr>
+                <td><strong>First Partition Ready</strong></td>
+                <td><strong>178 ms</strong></td>
+                <td>13,404 ms (13.4 s)</td>
+                <td>75× faster readiness</td>
+              </tr>
+              <tr>
+                <td><strong>Warmed Network Throughput</strong></td>
+                <td><strong>15,822 rec/s (15.45 MB/s)</strong></td>
+                <td>15,082 rec/s (14.73 MB/s)</td>
+                <td>+5% sustained wire throughput</td>
+              </tr>
+              <tr>
+                <td><strong>Average / P99 Wire Latency</strong></td>
+                <td><strong>107.28 ms / 167.0 ms</strong></td>
+                <td>126.33 ms / 201.0 ms</td>
+                <td>15–17% lower wire latency</td>
+              </tr>
+              <tr>
+                <td><strong>OS Thread Count</strong></td>
+                <td><strong>9 threads</strong></td>
+                <td>214 threads</td>
+                <td>24× fewer OS threads</td>
+              </tr>
+              <tr>
+                <td><strong>Idle CPU / GC Pauses</strong></td>
+                <td><strong>0.00% CPU / 0 ms GC</strong></td>
+                <td>5.15% CPU / ZGC/G1 pauses</td>
+                <td>Deterministic P99.99</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="kafka-apis">
+        <h2>Kafka Protocol &amp; Cluster APIs</h2>
+        <p class="section-lead">
+          Full wire-protocol compatibility for producers, consumers, transactions, security (TLS, SASL PLAIN/SCRAM-SHA-256, ACLs),
+          and cluster controller operations.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>API Key</th>
+                <th>Operation</th>
+                <th>Role</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>0 / 1 / 3 / 18</code></td>
+                <td><strong>Produce, Fetch, Metadata, ApiVersions</strong></td>
+                <td>Core data plane, zero-copy batching, and client negotiation</td>
+                <td><span class="pill-ok">Complete</span></td>
+              </tr>
+              <tr>
+                <td><code>4</code></td>
+                <td><strong>LeaderAndIsr</strong></td>
+                <td>Partition leadership and ISR assignment management</td>
+                <td><span class="pill-ok">Complete</span></td>
+              </tr>
+              <tr>
+                <td><code>5</code></td>
+                <td><strong>StopReplica</strong></td>
+                <td>Graceful replica stop and partition teardown</td>
+                <td><span class="pill-ok">Complete</span></td>
+              </tr>
+              <tr>
+                <td><code>6</code></td>
+                <td><strong>UpdateMetadata</strong></td>
+                <td>Cluster broker and partition metadata propagation</td>
+                <td><span class="pill-ok">Complete</span></td>
+              </tr>
+              <tr>
+                <td><code>7</code></td>
+                <td><strong>ControlledShutdown</strong></td>
+                <td>Graceful broker shutdown and leadership handoff</td>
+                <td><span class="pill-ok">Complete</span></td>
+              </tr>
+              <tr>
+                <td><code>8–17, 19–37</code></td>
+                <td><strong>Groups, Transactions, Admin &amp; SASL/ACLs</strong></td>
+                <td>Consumer group coordination, EOS fencing, topic/config/ACL management</td>
+                <td><span class="pill-ok">Complete</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="quickstart">
+        <h2>Quickstart</h2>
+        <p class="section-lead">
+          Run the prebuilt multi-arch (<code>linux/amd64</code>, <code>linux/arm64</code>) container in seconds or build
+          from source with Rust 1.101.0.
+        </p>
+        <h3>Run with Docker</h3>
+        <pre><code>docker run -d \
+  --name oxidemq \
+  -p 9092:9092 \
+  -p 9093:9093 \
+  -p 8081:8081 \
+  -p 8082:8082 \
+  ehlers320/oxidemq:latest</code></pre>
+        <ul>
+          <li><strong>Kafka PLAINTEXT:</strong> <code>127.0.0.1:9092</code></li>
+          <li><strong>Kafka SSL/TLS:</strong> <code>127.0.0.1:9093</code></li>
+          <li><strong>Confluent Schema Registry v1:</strong> <code>http://127.0.0.1:8081</code></li>
+          <li><strong>Embedded Web Console &amp; Admin API:</strong> <code>http://127.0.0.1:8082</code></li>
+        </ul>
+
+        <h3 style="margin-top: 24px;">Build from Source</h3>
+        <pre><code>git clone https://github.com/ehlerst/oxideMq.git
+cd oxideMq
+cargo build --release -p oxidemq-server
+./target/release/oxidemq start</code></pre>
+      </section>
+
+      <section id="testcontainers">
+        <h2>Testcontainers Integration (Java &amp; Rust)</h2>
+        <p class="section-lead">
+          Spin up an isolated, Kafka-compatible broker in milliseconds inside CI and local integration tests.
+        </p>
+        <h3>Java (JUnit 5)</h3>
+        <pre><code>@Testcontainers
+class MyServiceIntegrationTest {
+    @Container
+    static final OxideMqContainer oxidemq = new OxideMqContainer();
+
+    @Test
+    void testKafkaProduce() throws Exception {
+        Properties props = new Properties();
+        props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, oxidemq.getBootstrapServers());
+        props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
+        props.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
+
+        try (KafkaProducer&lt;String, String&gt; producer = new KafkaProducer&lt;&gt;(props)) {
+            producer.send(new ProducerRecord&lt;&gt;("my-topic", "key", "val")).get();
+        }
+    }
+}</code></pre>
+
+        <h3>Rust (<code>testcontainers</code> crate)</h3>
+        <pre><code>use testcontainers::runners::AsyncRunner;
+use testcontainers::GenericImage;
+
+let image = GenericImage::new("ehlers320/oxidemq", "latest")
+    .with_exposed_port(9092.tcp())
+    .with_exposed_port(8082.tcp());
+let container = image.start().await.unwrap();
+let kafka_port = container.get_host_port_ipv4(9092.tcp()).await.unwrap();</code></pre>
+      </section>
+
+      <section id="faq">
+        <h2>Frequently Asked Questions</h2>
+        <div class="faq-list">
+          <div class="card">
+            <h3>Is oxideMq compatible with existing Kafka Java, Go, Python, and Rust clients?</h3>
+            <p>Yes. oxideMq speaks the standard Apache Kafka® binary wire protocol and is tested continuously against the official Apache Kafka Java client via Testcontainers.</p>
+          </div>
+          <div class="card">
+            <h3>Why build a Kafka-compatible broker in pure Rust?</h3>
+            <p>Eliminating the JVM removes multi-gigabyte heap overhead, slow 10–15 second cold starts, and unpredictable GC stop-the-world pauses—making it ideal for both cloud-native S3 streaming and lightweight CI/edge deployments.</p>
+          </div>
+          <div class="card">
+            <h3>Where can I read the deep-dive technical docs and roadmap?</h3>
+            <p>
+              See <a href="https://github.com/ehlerst/oxideMq/blob/main/docs/technical.md" target="_blank" rel="noopener">Technical Architecture</a>,
+              <a href="https://github.com/ehlerst/oxideMq/blob/main/docs/api-status.md" target="_blank" rel="noopener">Kafka API Status</a>, and
+              <a href="https://github.com/ehlerst/oxideMq/blob/main/docs/roadmap.md" target="_blank" rel="noopener">Project Roadmap</a> on GitHub.
+            </p>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span><strong>oxideMq</strong> · Dual-licensed under Apache-2.0 OR MIT</span>
+      <span>
+        <a href="https://github.com/ehlerst/oxideMq" target="_blank" rel="noopener">GitHub</a> ·
+        <a href="https://hub.docker.com/r/ehlers320/oxidemq" target="_blank" rel="noopener">Docker Hub</a> ·
+        <a href="https://github.com/ehlerst/oxideMq/blob/main/README.md" target="_blank" rel="noopener">README</a>
+      </span>
+    </div>
+  </footer>
+</body>
+</html>

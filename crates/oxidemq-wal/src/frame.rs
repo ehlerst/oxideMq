@@ -25,6 +25,7 @@ impl WalRecord {
     }
 
     /// Serializes the WAL record into the provided buffer with magic and CRC32C checksum.
+    #[optimize(speed)]
     pub fn encode(&self, dst: &mut BytesMut) {
         let payload_len = self.payload.len() as u32;
         let total_len = HEADER_SIZE + self.payload.len();
@@ -56,6 +57,7 @@ impl WalRecord {
     /// Returns `Ok(Some((record, bytes_consumed)))` if a complete valid record was parsed.
     /// Returns `Ok(None)` if more data is needed (partial record at EOF).
     /// Returns `Err(OxideMqError)` if data is corrupted (invalid magic or CRC mismatch).
+    #[optimize(speed)]
     pub fn decode(src: &[u8]) -> Result<Option<(Self, usize)>> {
         if src.len() < HEADER_SIZE {
             return Ok(None);

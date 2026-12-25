@@ -28,6 +28,7 @@ impl LogCache {
     }
 
     /// Stores a record batch in the cache. Evicts oldest entries if capacity is exceeded.
+    #[optimize(speed)]
     pub fn put(&self, stream_id: u64, offset: i64, data: Bytes) {
         let data_len = data.len();
         let mut streams = self.streams.write();
@@ -70,6 +71,7 @@ impl LogCache {
 
     /// Retrieves contiguous records starting at `start_offset` up to `max_bytes`.
     /// If the start offset is not in cache, records a miss.
+    #[optimize(speed)]
     pub fn read_range(
         &self,
         stream_id: u64,

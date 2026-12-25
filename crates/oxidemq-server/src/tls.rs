@@ -27,6 +27,7 @@ impl Default for TlsConfig {
     }
 }
 
+#[optimize(size)]
 pub fn create_tls_acceptor(config: &TlsConfig) -> Result<TlsAcceptor> {
     // Install default ring crypto provider if not already set
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -50,6 +51,7 @@ pub fn create_tls_acceptor(config: &TlsConfig) -> Result<TlsAcceptor> {
     Ok(TlsAcceptor::from(Arc::new(server_config)))
 }
 
+#[optimize(size)]
 fn load_certs_and_key(
     cert_path: &Path,
     key_path: &Path,
@@ -69,6 +71,7 @@ fn load_certs_and_key(
     Ok((certs, key))
 }
 
+#[optimize(size)]
 pub fn generate_self_signed_cert() -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>
 {
     let subject_alt_names = vec![
@@ -130,6 +133,7 @@ impl rustls::client::danger::ServerCertVerifier for InsecureCertVerifier {
 }
 
 /// Create a TLS connector configured to accept self-signed certificates for benchmarking and local testing.
+#[optimize(size)]
 pub fn create_insecure_tls_connector() -> tokio_rustls::TlsConnector {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let client_config = rustls::ClientConfig::builder()

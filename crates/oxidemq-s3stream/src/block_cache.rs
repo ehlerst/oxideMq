@@ -45,6 +45,7 @@ impl BlockCache {
     }
 
     /// Retrieves a block from the cache, updating its LRU position.
+    #[optimize(speed)]
     pub fn get(&self, key: &BlockKey) -> Option<Bytes> {
         let entries = self.entries.read();
         if let Some(data) = entries.get(key) {
@@ -67,6 +68,7 @@ impl BlockCache {
     }
 
     /// Stores a block in the cache, evicting the least recently used blocks if capacity is exceeded.
+    #[optimize(speed)]
     pub fn put(&self, key: BlockKey, data: Bytes) {
         let data_len = data.len();
         let mut entries = self.entries.write();

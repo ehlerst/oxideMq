@@ -1,0 +1,4 @@
+# Cargo 1.100+ supply-chain protection: ignore newly published crate versions
+# until they have aged for at least 3 days on the registry (RFC 3923).
+[registry]
+global-min-publish-age = "3 days"

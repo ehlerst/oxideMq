@@ -69,6 +69,7 @@ impl KafkaDecoder {
         Ok(Some(src.copy_to_bytes(len)))
     }
 
+    #[optimize(speed)]
     pub fn read_unsigned_varint(src: &mut Bytes) -> Result<u64> {
         let mut value: u64 = 0;
         let mut shift = 0;
@@ -86,6 +87,7 @@ impl KafkaDecoder {
         Err(OxideMqError::Protocol("Truncated varint".into()))
     }
 
+    #[optimize(speed)]
     pub fn read_varint(src: &mut Bytes) -> Result<i64> {
         let uval = Self::read_unsigned_varint(src)?;
         // Zigzag decode
@@ -145,6 +147,7 @@ impl KafkaEncoder {
         }
     }
 
+    #[optimize(speed)]
     pub fn write_unsigned_varint(dst: &mut BytesMut, mut value: u64) {
         while value >= 0x80 {
             dst.put_u8(((value & 0x7F) as u8) | 0x80);
@@ -153,6 +156,7 @@ impl KafkaEncoder {
         dst.put_u8(value as u8);
     }
 
+    #[optimize(speed)]
     pub fn write_varint(dst: &mut BytesMut, value: i64) {
         // Zigzag encode
         let zigzag = ((value << 1) ^ (value >> 63)) as u64;

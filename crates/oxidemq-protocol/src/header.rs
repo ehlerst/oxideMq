@@ -27,6 +27,7 @@ impl RequestHeader {
         }
     }
 
+    #[optimize(speed)]
     pub fn decode(src: &mut Bytes) -> Result<Self> {
         if src.len() < 8 {
             return Err(OxideMqError::Protocol("Truncated request header".into()));
@@ -52,6 +53,7 @@ impl RequestHeader {
         })
     }
 
+    #[optimize(speed)]
     pub fn encode(&self, dst: &mut BytesMut) {
         dst.put_i16(self.api_key as i16);
         dst.put_i16(self.api_version);
@@ -71,6 +73,7 @@ impl ResponseHeader {
         Self { correlation_id }
     }
 
+    #[optimize(speed)]
     pub fn decode(src: &mut Bytes) -> Result<Self> {
         if src.len() < 4 {
             return Err(OxideMqError::Protocol("Truncated response header".into()));
@@ -79,6 +82,7 @@ impl ResponseHeader {
         Ok(Self { correlation_id })
     }
 
+    #[optimize(speed)]
     pub fn encode(&self, dst: &mut BytesMut) {
         dst.put_i32(self.correlation_id);
     }

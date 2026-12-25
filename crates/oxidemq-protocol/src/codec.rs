@@ -19,6 +19,7 @@ impl Decoder for KafkaFrameCodec {
     type Item = Bytes;
     type Error = OxideMqError;
 
+    #[optimize(speed)]
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>> {
         if src.len() < 4 {
             // Need at least 4 bytes for length header
@@ -61,6 +62,7 @@ impl Decoder for KafkaFrameCodec {
 impl Encoder<Bytes> for KafkaFrameCodec {
     type Error = io::Error;
 
+    #[optimize(speed)]
     fn encode(&mut self, item: Bytes, dst: &mut BytesMut) -> std::result::Result<(), Self::Error> {
         let len = item.len() as i32;
         dst.reserve(4 + item.len());

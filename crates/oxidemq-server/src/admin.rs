@@ -20,6 +20,7 @@ pub struct AppState {
     pub start_time: Instant,
 }
 
+#[optimize(size)]
 pub fn create_admin_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(ui_handler))
@@ -51,6 +52,7 @@ async fn version_handler() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+#[optimize(size)]
 async fn status_handler(State(state): State<AppState>) -> Json<Value> {
     let snapshot = ClusterStateSnapshot::capture(&state.cluster_state, &state.coordinator);
     let chaos_rules = state.chaos.list_rules();
@@ -67,17 +69,20 @@ async fn status_handler(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
+#[optimize(size)]
 async fn dump_state_handler(State(state): State<AppState>) -> Json<ClusterStateSnapshot> {
     let snapshot = ClusterStateSnapshot::capture(&state.cluster_state, &state.coordinator);
     Json(snapshot)
 }
 
+#[optimize(size)]
 async fn reset_state_handler(State(state): State<AppState>) -> impl IntoResponse {
     state.cluster_state.reset();
     state.coordinator.reset();
     Json(json!({ "status": "ok", "message": "Cluster state reset to clean initial state" }))
 }
 
+#[optimize(size)]
 async fn load_state_handler(
     State(state): State<AppState>,
     Json(snapshot): Json<ClusterStateSnapshot>,
@@ -88,10 +93,12 @@ async fn load_state_handler(
     }
 }
 
+#[optimize(size)]
 async fn list_chaos_handler(State(state): State<AppState>) -> Json<Vec<ChaosRule>> {
     Json(state.chaos.list_rules())
 }
 
+#[optimize(size)]
 async fn add_chaos_handler(
     State(state): State<AppState>,
     Json(rule): Json<ChaosRule>,
@@ -100,6 +107,7 @@ async fn add_chaos_handler(
     Json(json!({ "status": "ok", "message": "Chaos rule registered" }))
 }
 
+#[optimize(size)]
 async fn clear_chaos_handler(State(state): State<AppState>) -> impl IntoResponse {
     state.chaos.clear_rules();
     Json(json!({ "status": "ok", "message": "All chaos rules cleared" }))
@@ -111,6 +119,7 @@ pub struct AdvertisedConfigRequest {
     pub port: Option<i32>,
 }
 
+#[optimize(size)]
 async fn update_advertised_handler(
     State(state): State<AppState>,
     Json(payload): Json<AdvertisedConfigRequest>,

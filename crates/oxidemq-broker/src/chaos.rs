@@ -81,6 +81,7 @@ impl ChaosEngine {
     /// Evaluates active rules for a given target.
     /// If a latency rule matches, returns `Some(duration)`.
     /// If an error rule triggers, returns `Err(OxideMqError)`.
+    #[optimize(speed)]
     pub fn check_fault(&self, target: FaultTarget) -> Result<Option<Duration>> {
         if !self.enabled.load(Ordering::Relaxed) {
             return Ok(None);

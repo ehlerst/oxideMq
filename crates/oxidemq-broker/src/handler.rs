@@ -131,6 +131,7 @@ impl BrokerEngine {
 
     /// Dispatches and processes an individual Kafka request given its header and body payload.
     /// Returns the serialized ResponseHeader + ResponsePayload (unframed).
+    #[optimize(speed)]
     pub fn handle_request(&self, header: &RequestHeader, body: &mut Bytes) -> Result<BytesMut> {
         let mut session = ConnectionAuthState::Authenticated {
             principal: "ANONYMOUS".to_string(),
@@ -139,6 +140,7 @@ impl BrokerEngine {
     }
 
     /// Dispatches and processes a Kafka request within an active connection session.
+    #[optimize(speed)]
     pub fn handle_connection_request(
         &self,
         session: &mut ConnectionAuthState,
@@ -1713,6 +1715,7 @@ impl BrokerEngine {
 
     /// Handles a raw 4-byte length-prefixed frame.
     /// Returns the length-prefixed response frame.
+    #[optimize(speed)]
     pub fn handle_frame(&self, frame: Bytes) -> Result<BytesMut> {
         let mut session = ConnectionAuthState::Authenticated {
             principal: "ANONYMOUS".to_string(),
@@ -1721,6 +1724,7 @@ impl BrokerEngine {
     }
 
     /// Handles a raw 4-byte length-prefixed frame within an active connection session.
+    #[optimize(speed)]
     pub fn handle_connection_frame(
         &self,
         session: &mut ConnectionAuthState,
@@ -1742,6 +1746,7 @@ impl BrokerEngine {
     }
 
     /// Processes an incoming TCP client connection stream until EOF or error.
+    #[inline]
     pub async fn process_connection<S>(&self, mut stream: S) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,

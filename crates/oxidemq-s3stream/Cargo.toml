@@ -2,6 +2,7 @@
 name = "oxidemq-s3stream"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 
@@ -11,12 +12,10 @@ oxidemq-wal = { workspace = true }
 bytes = { workspace = true }
 tokio = { workspace = true }
 parking_lot = { workspace = true }
-dashmap = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 crc32fast = { workspace = true }
 aws-sdk-s3 = { workspace = true }
-aws-config = { workspace = true }
 aws-credential-types = { workspace = true }
 
 [dev-dependencies]

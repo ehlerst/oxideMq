@@ -2,9 +2,9 @@ use bytes::{Bytes, BytesMut};
 use std::alloc::{alloc, dealloc, Layout};
 use std::ops::{Deref, DerefMut};
 
-const CRC32C_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let poly = 0x82F63B78;
+const fn make_crc32c_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
+    let poly = 0x82F6_3B78u32;
     let mut i = 0;
     while i < 256 {
         let mut crc = i as u32;
@@ -17,21 +17,100 @@ const CRC32C_TABLE: [u32; 256] = {
             }
             j += 1;
         }
-        table[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    table
-};
-
-/// Calculate CRC32C (Castagnoli) using the standard Kafka polynomial 0x1EDC6F41 (reversed 0x82F63B78).
-#[inline]
-pub fn compute_crc32c(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFFFFFFu32;
-    for &b in data {
-        let index = ((crc ^ (b as u32)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32C_TABLE[index];
+    let mut t = 1;
+    while t < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = tables[t - 1][i];
+            tables[t][i] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            i += 1;
+        }
+        t += 1;
     }
-    crc ^ 0xFFFFFFFF
+    tables
+}
+
+const CRC32C_TABLES: [[u32; 256]; 8] = make_crc32c_tables();
+
+#[optimize(speed)]
+#[inline]
+fn compute_crc32c_sw(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    let (chunks, remainder) = data.as_chunks::<8>();
+    for chunk in chunks {
+        let low = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let high = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        crc = CRC32C_TABLES[7][(low & 0xFF) as usize]
+            ^ CRC32C_TABLES[6][((low >> 8) & 0xFF) as usize]
+            ^ CRC32C_TABLES[5][((low >> 16) & 0xFF) as usize]
+            ^ CRC32C_TABLES[4][(low >> 24) as usize]
+            ^ CRC32C_TABLES[3][(high & 0xFF) as usize]
+            ^ CRC32C_TABLES[2][((high >> 8) & 0xFF) as usize]
+            ^ CRC32C_TABLES[1][((high >> 16) & 0xFF) as usize]
+            ^ CRC32C_TABLES[0][(high >> 24) as usize];
+    }
+    for &b in remainder {
+        crc = (crc >> 8) ^ CRC32C_TABLES[0][((crc ^ (b as u32)) & 0xFF) as usize];
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+#[inline(always)]
+unsafe fn compute_crc32c_x86_sse42(data: &[u8]) -> u32 {
+    use std::arch::x86_64::{_mm_crc32_u64, _mm_crc32_u8};
+    let mut crc = 0xFFFF_FFFFu64;
+    let (chunks, remainder) = data.as_chunks::<8>();
+    for chunk in chunks {
+        crc = _mm_crc32_u64(crc, u64::from_le_bytes(*chunk));
+    }
+    let mut crc32 = crc as u32;
+    for &b in remainder {
+        crc32 = _mm_crc32_u8(crc32, b);
+    }
+    crc32 ^ 0xFFFF_FFFFu32
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+#[inline(always)]
+unsafe fn compute_crc32c_aarch64_hw(data: &[u8]) -> u32 {
+    use std::arch::aarch64::{__crc32cb, __crc32cd};
+    let mut crc = 0xFFFF_FFFFu32;
+    let (chunks, remainder) = data.as_chunks::<8>();
+    for chunk in chunks {
+        crc = __crc32cd(crc, u64::from_le_bytes(*chunk));
+    }
+    for &b in remainder {
+        crc = __crc32cb(crc, b);
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+/// Calculate CRC32C (Castagnoli) using hardware SSE4.2 / ARMv8 CRC intrinsics
+/// with a compile-time Slicing-by-8 software fallback (Kafka polynomial 0x1EDC6F41).
+#[inline]
+#[optimize(speed)]
+pub fn compute_crc32c(data: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            // SAFETY: Checked SSE4.2 support at runtime.
+            return unsafe { compute_crc32c_x86_sse42(data) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("crc") {
+            // SAFETY: Checked ARMv8 CRC extension at runtime.
+            return unsafe { compute_crc32c_aarch64_hw(data) };
+        }
+    }
+    compute_crc32c_sw(data)
 }
 
 /// An aligned memory buffer suitable for Linux `O_DIRECT` raw device I/O.
@@ -91,6 +170,7 @@ impl AlignedBuffer {
     }
 
     /// Appends a byte slice to the aligned buffer.
+    #[optimize(speed)]
     pub fn extend_from_slice(&mut self, data: &[u8]) -> bool {
         if self.len + data.len() > self.capacity {
             return false;
