@@ -435,6 +435,19 @@ impl BrokerEngine {
                         let (err, base_off, append_time, start_off) = if let Err(e) = &fault {
                             error!("Chaos fault injected on Produce for {}: {}", tp, e);
                             (KafkaErrorCode::UnknownServer, -1, -1, 0)
+                        } else if !self.enable_schema_validation && !p.has_compressed_records() {
+                            match partition.append_records(p.records) {
+                                Ok((b_off, a_time)) => (
+                                    KafkaErrorCode::None,
+                                    b_off,
+                                    a_time,
+                                    partition.log_start_offset(),
+                                ),
+                                Err(e) => {
+                                    error!("Failed to append records to {}: {}", tp, e);
+                                    (KafkaErrorCode::UnknownServer, -1, -1, 0)
+                                }
+                            }
                         } else {
                             // Validate and decompress if compressed, ensuring payload integrity
                             match p.decompressed_records() {
@@ -446,9 +459,10 @@ impl BrokerEngine {
                                     (KafkaErrorCode::CorruptMessage, -1, -1, 0)
                                 }
                                 Ok(decompressed) => {
-                                    if self.enable_schema_validation
-                                        && !self.validate_record_payloads(&decompressed)
-                                    {
+                                    let schema_valid = !self.enable_schema_validation
+                                        || self.validate_record_payloads(&decompressed);
+                                    drop(decompressed);
+                                    if !schema_valid {
                                         error!(
                                             "Schema validation failed for record produced to {}",
                                             tp
