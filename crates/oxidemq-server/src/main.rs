@@ -6,7 +6,7 @@ use oxidemq_broker::router::ClusterState;
 use oxidemq_broker::sasl::{SaslAuthenticator, SaslMechanism};
 use oxidemq_broker::schema_registry::SchemaRegistry;
 use oxidemq_broker::AclAuthorizer;
-use oxidemq_core::config::OxideConfig;
+use oxidemq_core::config::{OxideConfig, WalConfig};
 use oxidemq_s3stream::block_cache::BlockCache;
 use oxidemq_s3stream::client::{MemoryObjectStorage, ObjectStorage, S3ClientStorage};
 use oxidemq_s3stream::log_cache::LogCache;
@@ -15,14 +15,17 @@ use oxidemq_server::schema_registry_http::{
     create_schema_registry_router, create_schema_registry_routes,
 };
 use oxidemq_server::tls::{create_tls_acceptor, TlsConfig};
+use oxidemq_wal::file::FileWal;
 use oxidemq_wal::memory::MemoryWal;
+use oxidemq_wal::WalEngine;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tracing::{error, info};
+use tokio::sync::Semaphore;
+use tracing::{error, info, warn};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -341,7 +344,38 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
     );
 
     // 1. Initialize Storage, Cache, and State Layers
-    let wal = Arc::new(MemoryWal::new());
+    let storage_engine = std::env::var("OXIDEMQ_STORAGE_ENGINE")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let wal_dir_env = std::env::var("OXIDEMQ_WAL_DIR").ok();
+    let wal: Arc<dyn WalEngine> = if storage_engine == "file" || wal_dir_env.is_some() {
+        let dir = wal_dir_env
+            .map(PathBuf::from)
+            .unwrap_or_else(|| config.wal.dir.clone());
+        let sync_to_disk = std::env::var("OXIDEMQ_WAL_SYNC")
+            .ok()
+            .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+            .unwrap_or(config.wal.sync_to_disk);
+        let direct_io = std::env::var("OXIDEMQ_WAL_DIRECT_IO")
+            .ok()
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(config.wal.direct_io);
+        let wal_cfg = WalConfig {
+            dir: dir.clone(),
+            sync_to_disk,
+            direct_io,
+            ..config.wal.clone()
+        };
+        info!(
+            "Initializing FileWal at {:?} (sync_to_disk={}, direct_io={})",
+            dir, sync_to_disk, direct_io
+        );
+        Arc::new(FileWal::open(wal_cfg).expect("Failed to initialize FileWal"))
+    } else {
+        Arc::new(MemoryWal::new())
+    };
+
+    let mut s3_uploader_enabled = false;
     let storage: Arc<dyn ObjectStorage> = if let Ok(bucket) = std::env::var("OXIDEMQ_S3_BUCKET") {
         let endpoint = std::env::var("OXIDEMQ_S3_ENDPOINT").ok();
         let region = std::env::var("OXIDEMQ_S3_REGION").ok();
@@ -349,19 +383,25 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
             "Initializing S3ClientStorage backend with bucket '{}' (endpoint: {:?})",
             bucket, endpoint
         );
-        Arc::new(
-            S3ClientStorage::new(bucket, endpoint.as_deref(), region.as_deref())
-                .expect("Failed to initialize S3ClientStorage"),
-        )
+        let s3 = S3ClientStorage::new(bucket, endpoint.as_deref(), region.as_deref())
+            .expect("Failed to initialize S3ClientStorage");
+        if let Err(e) = s3.ensure_bucket_async().await {
+            warn!("S3 ensure_bucket failed (continuing): {}", e);
+        }
+        s3_uploader_enabled = true;
+        Arc::new(s3)
     } else if let Ok(endpoint) = std::env::var("OXIDEMQ_S3_ENDPOINT") {
         info!(
             "Initializing S3ClientStorage backend with endpoint '{}'",
             endpoint
         );
-        Arc::new(
-            S3ClientStorage::new("oxidemq-data", Some(&endpoint), None)
-                .expect("Failed to initialize S3ClientStorage"),
-        )
+        let s3 = S3ClientStorage::new("oxidemq-data", Some(&endpoint), None)
+            .expect("Failed to initialize S3ClientStorage");
+        if let Err(e) = s3.ensure_bucket_async().await {
+            warn!("S3 ensure_bucket failed (continuing): {}", e);
+        }
+        s3_uploader_enabled = true;
+        Arc::new(s3)
     } else {
         info!("Using in-memory Tier 1 storage backend (MemoryObjectStorage)");
         Arc::new(MemoryObjectStorage::new())
@@ -389,6 +429,62 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
         log_cache,
         block_cache,
     ));
+
+    if s3_uploader_enabled {
+        let upload_interval_ms = std::env::var("OXIDEMQ_S3_UPLOAD_INTERVAL_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(200);
+        let batch_bytes = std::env::var("OXIDEMQ_S3_BATCH_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(8 * 1024 * 1024);
+        let max_concurrency = std::env::var("OXIDEMQ_S3_UPLOAD_CONCURRENCY")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4)
+            .max(1);
+        let uploader_state = Arc::clone(&cluster_state);
+        info!(
+            "Spawning background S3Stream uploader (interval={}ms, batch_bytes={}, concurrency={})",
+            upload_interval_ms, batch_bytes, max_concurrency
+        );
+        tokio::spawn(async move {
+            let sem = Arc::new(Semaphore::new(max_concurrency));
+            let mut ticker = tokio::time::interval(Duration::from_millis(upload_interval_ms));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                let partitions = uploader_state.all_partitions();
+                for part in partitions {
+                    let stream = Arc::clone(&part.stream);
+                    if stream.next_offset() <= stream.uploaded_offset() {
+                        continue;
+                    }
+                    let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+                        break;
+                    };
+                    tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        while stream.next_offset() > stream.uploaded_offset() {
+                            match stream.flush_to_s3(batch_bytes) {
+                                Ok(Some(_)) => {}
+                                Ok(None) => break,
+                                Err(e) => {
+                                    warn!(
+                                        "S3Stream upload failed for stream {}: {}",
+                                        stream.stream_id(),
+                                        e
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        });
+    }
     let coordinator = Arc::new(GroupCoordinator::new());
     let chaos = Arc::new(ChaosEngine::new());
     let schema_registry = Arc::new(SchemaRegistry::new());

@@ -172,8 +172,8 @@ impl FileWal {
                         }
                     }
 
-                    // Optional short group commit window if batch is small
-                    if batch.len() < 16 && !commit_window.is_zero() {
+                    // Optional short group commit window to amortize fsync when syncing to disk
+                    if sync_to_disk && batch.len() < 16 && !commit_window.is_zero() {
                         thread::sleep(commit_window);
                         while batch.len() < max_batch_size {
                             match rx.try_recv() {

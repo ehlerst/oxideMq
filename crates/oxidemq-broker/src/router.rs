@@ -598,6 +598,11 @@ impl ClusterState {
         self.partitions.read().len()
     }
 
+    /// Returns a snapshot of all currently provisioned partitions.
+    pub fn all_partitions(&self) -> Vec<Arc<Partition>> {
+        self.partitions.read().values().cloned().collect()
+    }
+
     pub fn reset(&self) {
         self.topics.write().clear();
         self.partitions.write().clear();

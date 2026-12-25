@@ -120,6 +120,43 @@ impl LogCache {
         }
     }
 
+    /// Reads cached batches with offset `>= min_offset` up to `max_bytes`, returning the batches
+    /// and the offset of the next cached batch (if any) without assuming unit-offset spacing.
+    #[optimize(speed)]
+    pub fn read_from_with_next(
+        &self,
+        stream_id: u64,
+        min_offset: i64,
+        max_bytes: usize,
+    ) -> (Vec<(i64, Bytes)>, Option<i64>) {
+        let streams = self.streams.read();
+        let Some(stream_map) = streams.get(&stream_id) else {
+            return (Vec::new(), None);
+        };
+
+        let mut result = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut next_offset = None;
+
+        for (&off, payload) in stream_map.range(min_offset..) {
+            if !result.is_empty() && total_bytes + payload.len() > max_bytes {
+                next_offset = Some(off);
+                break;
+            }
+            total_bytes += payload.len();
+            result.push((off, payload.clone()));
+            if total_bytes >= max_bytes {
+                next_offset = stream_map
+                    .range((std::ops::Bound::Excluded(off), std::ops::Bound::Unbounded))
+                    .next()
+                    .map(|(&k, _)| k);
+                break;
+            }
+        }
+
+        (result, next_offset)
+    }
+
     /// Evicts records up to `up_to_offset` for a given stream (e.g. after compaction or S3 upload).
     pub fn trim(&self, stream_id: u64, up_to_offset: i64) {
         let mut streams = self.streams.write();

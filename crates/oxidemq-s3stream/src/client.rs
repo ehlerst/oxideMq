@@ -211,6 +211,33 @@ impl S3ClientStorage {
         &self.bucket
     }
 
+    /// Creates the configured bucket if it does not already exist.
+    pub async fn ensure_bucket_async(&self) -> Result<()> {
+        match self
+            .client
+            .create_bucket()
+            .bucket(&self.bucket)
+            .send()
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let err_str = format!("{e:?}");
+                if err_str.contains("BucketAlreadyOwnedByYou")
+                    || err_str.contains("BucketAlreadyExists")
+                    || err_str.contains("409")
+                {
+                    Ok(())
+                } else {
+                    Err(OxideMqError::Storage(format!(
+                        "S3 CreateBucket error for bucket '{}': {e}",
+                        self.bucket
+                    )))
+                }
+            }
+        }
+    }
+
     /// Uploads an immutable object asynchronously.
     pub async fn put_object_async(&self, key: &str, data: Bytes) -> Result<()> {
         self.client

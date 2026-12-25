@@ -6,7 +6,7 @@ use crate::S3StreamStorage;
 use bytes::Bytes;
 use oxidemq_core::error::{OxideMqError, Result};
 use oxidemq_wal::WalEngine;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
@@ -25,11 +25,13 @@ pub struct S3Stream {
     pub(crate) stream_id: u64,
     pub(crate) start_offset: AtomicI64,
     pub(crate) next_offset: AtomicI64,
+    pub(crate) uploaded_offset: AtomicI64,
     pub(crate) wal: Arc<dyn WalEngine>,
     pub(crate) storage: Arc<dyn ObjectStorage>,
     pub(crate) log_cache: Arc<LogCache>,
     pub(crate) block_cache: Arc<BlockCache>,
     pub(crate) s3_objects: Arc<RwLock<Vec<S3ObjectMeta>>>,
+    upload_lock: Mutex<()>,
 }
 
 impl S3Stream {
@@ -76,11 +78,13 @@ impl S3Stream {
             stream_id,
             start_offset: AtomicI64::new(start_offset),
             next_offset: AtomicI64::new(start_offset),
+            uploaded_offset: AtomicI64::new(start_offset),
             wal,
             storage,
             log_cache,
             block_cache,
             s3_objects: Arc::new(RwLock::new(Vec::new())),
+            upload_lock: Mutex::new(()),
         }
     }
 
@@ -212,6 +216,44 @@ impl S3Stream {
         let _ = self.wal.trim(self.stream_id, start_offset);
 
         Ok(object_key)
+    }
+
+    /// Returns the offset watermark that has been durably uploaded to S3.
+    pub fn uploaded_offset(&self) -> i64 {
+        self.uploaded_offset.load(Ordering::Acquire)
+    }
+
+    /// Flushes unflushed records from Tier 1 LogCache into an immutable S3 object and trims WAL.
+    pub fn flush_to_s3(&self, max_bytes: usize) -> Result<Option<(String, usize)>> {
+        let _guard = self.upload_lock.lock();
+        let uploaded = self.uploaded_offset.load(Ordering::Acquire);
+        let hw = self.next_offset.load(Ordering::Acquire);
+        if hw <= uploaded {
+            return Ok(None);
+        }
+
+        let (entries, next_cached) =
+            self.log_cache
+                .read_from_with_next(self.stream_id, uploaded, max_bytes);
+        if entries.is_empty() {
+            self.uploaded_offset.store(hw, Ordering::Release);
+            return Ok(None);
+        }
+
+        let start_off = entries[0].0;
+        let next_uploaded = next_cached.unwrap_or(hw).max(start_off + 1);
+        let end_off = (next_uploaded - 1).max(start_off);
+        let mut total_bytes = 0usize;
+        let mut records = Vec::with_capacity(entries.len());
+        for (_, payload) in entries {
+            total_bytes += payload.len();
+            records.push(payload);
+        }
+
+        let key = self.upload_batch(start_off, end_off, records)?;
+        let _ = self.wal.trim(self.stream_id, next_uploaded);
+        self.uploaded_offset.store(next_uploaded, Ordering::Release);
+        Ok(Some((key, total_bytes)))
     }
 
     /// Returns the number of immutable S3 objects registered for this stream.
@@ -350,5 +392,52 @@ mod tests {
             .unwrap();
         assert_eq!(off, 0);
         assert_eq!(stream.next_offset(), 5);
+    }
+
+    #[test]
+    fn test_s3_stream_flush_to_s3_multi_record_batches() {
+        let wal = Arc::new(MemoryWal::new());
+        let storage = Arc::new(MemoryObjectStorage::new());
+        let log_cache = Arc::new(LogCache::new(1024 * 1024));
+        let block_cache = Arc::new(BlockCache::new(1024 * 1024));
+
+        let stream = S3Stream::new(
+            400,
+            0,
+            wal,
+            Arc::clone(&storage) as Arc<dyn ObjectStorage>,
+            log_cache,
+            block_cache,
+        );
+
+        assert_eq!(
+            stream
+                .append_with_count(Bytes::from_static(b"batch-a"), 50)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            stream
+                .append_with_count(Bytes::from_static(b"batch-b"), 50)
+                .unwrap(),
+            50
+        );
+        assert_eq!(stream.uploaded_offset(), 0);
+
+        let uploaded = stream.flush_to_s3(1024 * 1024).unwrap();
+        assert!(uploaded.is_some());
+        let (key, bytes) = uploaded.unwrap();
+        assert_eq!(
+            key,
+            "streams/400/00000000000000000000_00000000000000000099.data"
+        );
+        assert_eq!(bytes, 14);
+        assert_eq!(stream.uploaded_offset(), 100);
+        assert_eq!(stream.s3_object_count(), 1);
+        assert_eq!(storage.put_count(), 1);
+
+        // Second flush with no new records is a no-op
+        assert!(stream.flush_to_s3(1024 * 1024).unwrap().is_none());
+        assert_eq!(storage.put_count(), 1);
     }
 }
