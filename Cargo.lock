@@ -2322,7 +2322,7 @@ checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 
 [[package]]
 name = "oxidemq-benchmarks"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "clap",
@@ -2342,7 +2342,7 @@ dependencies = [
 
 [[package]]
 name = "oxidemq-broker"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2362,7 +2362,7 @@ dependencies = [
 
 [[package]]
 name = "oxidemq-compat-tests"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2382,7 +2382,7 @@ dependencies = [
 
 [[package]]
 name = "oxidemq-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "chrono",
@@ -2399,7 +2399,7 @@ dependencies = [
 
 [[package]]
 name = "oxidemq-protocol"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -2412,7 +2412,7 @@ dependencies = [
 
 [[package]]
 name = "oxidemq-s3stream"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "aws-credential-types",
  "aws-sdk-s3",
@@ -2430,7 +2430,7 @@ dependencies = [
 
 [[package]]
 name = "oxidemq-server"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -2456,7 +2456,7 @@ dependencies = [
 
 [[package]]
 name = "oxidemq-wal"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "crc32fast",
