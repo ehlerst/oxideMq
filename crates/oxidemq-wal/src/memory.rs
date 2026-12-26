@@ -107,8 +107,13 @@ impl MemoryWal {
 impl WalEngine for MemoryWal {
     #[optimize(speed)]
     fn append(&self, stream_id: u64, offset: i64, data: &[u8]) -> Result<u64> {
+        self.append_bytes(stream_id, offset, Bytes::copy_from_slice(data))
+    }
+
+    #[optimize(speed)]
+    fn append_bytes(&self, stream_id: u64, offset: i64, data: Bytes) -> Result<u64> {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        let record = WalRecord::new(seq, stream_id, offset, Bytes::copy_from_slice(data));
+        let record = WalRecord::new(seq, stream_id, offset, data);
 
         {
             let mut recs = self.records.write();
@@ -121,6 +126,37 @@ impl WalEngine for MemoryWal {
         }
 
         Ok(seq)
+    }
+
+    #[optimize(speed)]
+    fn append_batch(&self, entries: Vec<(u64, i64, Bytes)>) -> Result<u64> {
+        if entries.is_empty() {
+            return Ok(self.next_seq.load(Ordering::Relaxed).saturating_sub(1));
+        }
+
+        let count = entries.len() as u64;
+        let first_seq = self.next_seq.fetch_add(count, Ordering::Relaxed);
+        let mut last_seq = first_seq;
+        let mut stream_seqs: Vec<(u64, u64)> = Vec::with_capacity(entries.len());
+
+        {
+            let mut recs = self.records.write();
+            for (idx, (stream_id, offset, data)) in entries.into_iter().enumerate() {
+                let seq = first_seq + idx as u64;
+                last_seq = seq;
+                recs.insert(seq, WalRecord::new(seq, stream_id, offset, data));
+                stream_seqs.push((stream_id, seq));
+            }
+        }
+
+        {
+            let mut s_idx = self.stream_indexes.write();
+            for (stream_id, seq) in stream_seqs {
+                s_idx.entry(stream_id).or_default().push(seq);
+            }
+        }
+
+        Ok(last_seq)
     }
 
     fn flush(&self) -> Result<()> {

@@ -1,5 +1,5 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use oxidemq_core::bytes_util::compute_crc32c;
+use oxidemq_core::bytes_util::{compute_crc32c, compute_crc32c_extend};
 use oxidemq_core::error::{OxideMqError, Result};
 
 pub const WAL_MAGIC: u32 = 0x5F57414C; // "_WAL"
@@ -22,6 +22,29 @@ impl WalRecord {
             offset,
             payload,
         }
+    }
+
+    /// Encodes a 36-byte WAL record header (magic + CRC32C over metadata & payload + metadata)
+    /// directly onto the stack without copying `payload`, for zero-copy vectored I/O (`writev`).
+    #[inline]
+    #[optimize(speed)]
+    pub fn encode_header(
+        seq: u64,
+        stream_id: u64,
+        offset: i64,
+        payload: &[u8],
+    ) -> [u8; HEADER_SIZE] {
+        let mut header = [0u8; HEADER_SIZE];
+        header[0..4].copy_from_slice(&WAL_MAGIC.to_be_bytes());
+        header[8..16].copy_from_slice(&seq.to_be_bytes());
+        header[16..24].copy_from_slice(&stream_id.to_be_bytes());
+        header[24..32].copy_from_slice(&offset.to_be_bytes());
+        header[32..36].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+
+        let meta_crc = compute_crc32c(&header[8..36]);
+        let full_crc = compute_crc32c_extend(meta_crc, payload);
+        header[4..8].copy_from_slice(&full_crc.to_be_bytes());
+        header
     }
 
     /// Serializes the WAL record into the provided buffer with magic and CRC32C checksum.

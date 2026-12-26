@@ -91,16 +91,31 @@ impl S3Stream {
     /// Appends a payload to the stream, advancing the watermark by `record_count`.
     #[optimize(speed)]
     pub fn append_with_count(&self, payload: Bytes, record_count: i64) -> Result<i64> {
-        let count = record_count.max(1);
-        let offset = self.next_offset.fetch_add(count, Ordering::AcqRel);
+        let offset = self.reserve_offset(record_count);
 
-        // Durability: write to WAL
-        self.wal.append(self.stream_id, offset, &payload)?;
+        // Durability: zero-copy write to WAL
+        self.wal
+            .append_bytes(self.stream_id, offset, payload.clone())?;
 
         // Caching: store in Tier 1 LogCache for zero-latency tailing reads
-        self.log_cache.put(self.stream_id, offset, payload);
+        self.cache_record(offset, payload);
 
         Ok(offset)
+    }
+
+    /// Atomically reserves a logical offset range of `record_count` records on this stream.
+    #[inline]
+    #[optimize(speed)]
+    pub fn reserve_offset(&self, record_count: i64) -> i64 {
+        let count = record_count.max(1);
+        self.next_offset.fetch_add(count, Ordering::AcqRel)
+    }
+
+    /// Inserts a WAL-committed payload into Tier 1 `LogCache` for tailing reads and S3 offloading.
+    #[inline]
+    #[optimize(speed)]
+    pub fn cache_record(&self, offset: i64, payload: Bytes) {
+        self.log_cache.put(self.stream_id, offset, payload);
     }
 
     /// Appends a payload to the stream.

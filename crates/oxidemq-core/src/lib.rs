@@ -3,7 +3,7 @@ pub mod config;
 pub mod error;
 pub mod types;
 
-pub use bytes_util::{compute_crc32c, AlignedBuffer, ByteAccumulator};
+pub use bytes_util::{compute_crc32c, compute_crc32c_extend, AlignedBuffer, ByteAccumulator};
 pub use config::{BrokerConfig, CacheConfig, OxideConfig, S3Config, WalConfig};
 pub use error::{OxideMqError, Result};
 pub use types::{CompressionCodec, Record, RecordBatch, RecordHeader, StreamId, TopicPartition};

@@ -1,6 +1,6 @@
 use oxidemq_core::error::Result;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{IoSlice, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 pub const WAL_FILE_EXTENSION: &str = "wal";
@@ -50,9 +50,44 @@ impl WalSegment {
     }
 
     /// Appends pre-encoded record bytes to this segment.
+    #[optimize(speed)]
     pub fn append(&mut self, data: &[u8]) -> Result<usize> {
         self.file.write_all(data)?;
         self.size += data.len();
+        Ok(self.size)
+    }
+
+    /// Appends multiple slices to this segment via vectored I/O (`writev`) with zero payload copies,
+    /// chunking to stay well below Linux `IOV_MAX` (1024).
+    #[optimize(speed)]
+    pub fn append_vectored(&mut self, slices: &mut [IoSlice<'_>]) -> Result<usize> {
+        const MAX_IOV_CHUNK: usize = 512;
+        for chunk in slices.chunks_mut(MAX_IOV_CHUNK) {
+            let mut bufs: &mut [IoSlice<'_>] = chunk;
+            while !bufs.is_empty() {
+                match self.file.write_vectored(bufs) {
+                    Ok(0) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WriteZero,
+                            "failed to write whole vectored WAL buffer",
+                        )
+                        .into());
+                    }
+                    Ok(mut n) => {
+                        self.size += n;
+                        while !bufs.is_empty() && n >= bufs[0].len() {
+                            n -= bufs[0].len();
+                            bufs = &mut bufs[1..];
+                        }
+                        if !bufs.is_empty() && n > 0 {
+                            bufs[0].advance(n);
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
         Ok(self.size)
     }
 
