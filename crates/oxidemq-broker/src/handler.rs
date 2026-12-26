@@ -408,97 +408,231 @@ impl BrokerEngine {
                 let req = ProduceRequest::decode(body, header.api_version)?;
                 let mut topic_responses = Vec::with_capacity(req.topic_data.len());
                 let fault = self.chaos.check_fault(FaultTarget::Produce);
+                let total_partitions: usize =
+                    req.topic_data.iter().map(|t| t.partitions.len()).sum();
 
-                for t in req.topic_data {
-                    let is_authorized = self.authorizer.authorize(
-                        principal,
-                        client_host,
-                        AclResourceType::Topic,
-                        &t.topic,
-                        AclOperation::Write,
-                    );
-                    let mut part_responses = Vec::with_capacity(t.partitions.len());
-                    for p in t.partitions {
-                        if !is_authorized {
-                            part_responses.push(PartitionProduceResponse {
-                                partition: p.partition,
-                                error_code: KafkaErrorCode::TopicAuthorizationFailed,
-                                base_offset: -1,
-                                log_append_time_ms: -1,
-                                log_start_offset: 0,
-                            });
-                            continue;
-                        }
-                        let tp = TopicPartition::new(&t.topic, p.partition);
-                        let partition = self.cluster_state.get_or_create_partition(&tp);
-
-                        let (err, base_off, append_time, start_off) = if let Err(e) = &fault {
-                            error!("Chaos fault injected on Produce for {}: {}", tp, e);
-                            (KafkaErrorCode::UnknownServer, -1, -1, 0)
-                        } else if !self.enable_schema_validation && !p.has_compressed_records() {
-                            match partition.append_records(p.records) {
-                                Ok((b_off, a_time)) => (
-                                    KafkaErrorCode::None,
-                                    b_off,
-                                    a_time,
-                                    partition.log_start_offset(),
-                                ),
-                                Err(e) => {
-                                    error!("Failed to append records to {}: {}", tp, e);
-                                    (KafkaErrorCode::UnknownServer, -1, -1, 0)
-                                }
+                if total_partitions <= 1 {
+                    for t in req.topic_data {
+                        let is_authorized = self.authorizer.authorize(
+                            principal,
+                            client_host,
+                            AclResourceType::Topic,
+                            &t.topic,
+                            AclOperation::Write,
+                        );
+                        let mut part_responses = Vec::with_capacity(t.partitions.len());
+                        for p in t.partitions {
+                            if !is_authorized {
+                                part_responses.push(PartitionProduceResponse {
+                                    partition: p.partition,
+                                    error_code: KafkaErrorCode::TopicAuthorizationFailed,
+                                    base_offset: -1,
+                                    log_append_time_ms: -1,
+                                    log_start_offset: 0,
+                                });
+                                continue;
                             }
-                        } else {
-                            // Validate and decompress if compressed, ensuring payload integrity
-                            match p.decompressed_records() {
-                                Err(e) => {
-                                    error!(
-                                        "Corrupted compressed record batch produced to {}: {}",
-                                        tp, e
-                                    );
-                                    (KafkaErrorCode::CorruptMessage, -1, -1, 0)
+                            let tp = TopicPartition::new(&t.topic, p.partition);
+                            let partition = self.cluster_state.get_or_create_partition(&tp);
+
+                            let (err, base_off, append_time, start_off) = if let Err(e) = &fault {
+                                error!("Chaos fault injected on Produce for {}: {}", tp, e);
+                                (KafkaErrorCode::UnknownServer, -1, -1, 0)
+                            } else if !self.enable_schema_validation && !p.has_compressed_records()
+                            {
+                                match partition.append_records(p.records) {
+                                    Ok((b_off, a_time)) => (
+                                        KafkaErrorCode::None,
+                                        b_off,
+                                        a_time,
+                                        partition.log_start_offset(),
+                                    ),
+                                    Err(e) => {
+                                        error!("Failed to append records to {}: {}", tp, e);
+                                        (KafkaErrorCode::UnknownServer, -1, -1, 0)
+                                    }
                                 }
-                                Ok(decompressed) => {
-                                    let schema_valid = !self.enable_schema_validation
-                                        || self.validate_record_payloads(&decompressed);
-                                    drop(decompressed);
-                                    if !schema_valid {
+                            } else {
+                                // Validate and decompress if compressed, ensuring payload integrity
+                                match p.decompressed_records() {
+                                    Err(e) => {
                                         error!(
-                                            "Schema validation failed for record produced to {}",
-                                            tp
+                                            "Corrupted compressed record batch produced to {}: {}",
+                                            tp, e
                                         );
-                                        (KafkaErrorCode::InvalidRecord, -1, -1, 0)
-                                    } else {
-                                        match partition.append_records(p.records) {
-                                            Ok((b_off, a_time)) => (
-                                                KafkaErrorCode::None,
-                                                b_off,
-                                                a_time,
-                                                partition.log_start_offset(),
-                                            ),
-                                            Err(e) => {
-                                                error!("Failed to append records to {}: {}", tp, e);
-                                                (KafkaErrorCode::UnknownServer, -1, -1, 0)
+                                        (KafkaErrorCode::CorruptMessage, -1, -1, 0)
+                                    }
+                                    Ok(decompressed) => {
+                                        let schema_valid = !self.enable_schema_validation
+                                            || self.validate_record_payloads(&decompressed);
+                                        drop(decompressed);
+                                        if !schema_valid {
+                                            error!(
+                                                "Schema validation failed for record produced to {}",
+                                                tp
+                                            );
+                                            (KafkaErrorCode::InvalidRecord, -1, -1, 0)
+                                        } else {
+                                            match partition.append_records(p.records) {
+                                                Ok((b_off, a_time)) => (
+                                                    KafkaErrorCode::None,
+                                                    b_off,
+                                                    a_time,
+                                                    partition.log_start_offset(),
+                                                ),
+                                                Err(e) => {
+                                                    error!(
+                                                        "Failed to append records to {}: {}",
+                                                        tp, e
+                                                    );
+                                                    (KafkaErrorCode::UnknownServer, -1, -1, 0)
+                                                }
                                             }
                                         }
                                     }
                                 }
-                            }
-                        };
+                            };
 
-                        part_responses.push(PartitionProduceResponse {
-                            partition: p.partition,
-                            error_code: err,
-                            base_offset: base_off,
-                            log_append_time_ms: append_time,
-                            log_start_offset: start_off,
+                            part_responses.push(PartitionProduceResponse {
+                                partition: p.partition,
+                                error_code: err,
+                                base_offset: base_off,
+                                log_append_time_ms: append_time,
+                                log_start_offset: start_off,
+                            });
+                        }
+
+                        topic_responses.push(TopicProduceResponse {
+                            topic: t.topic,
+                            partitions: part_responses,
+                        });
+                    }
+                } else {
+                    // Multi-partition ProduceRequest: stage all valid partitions and submit
+                    // one single zero-copy WAL batch commit across all partitions.
+                    let mut wal_entries: Vec<(u64, i64, Bytes)> =
+                        Vec::with_capacity(total_partitions);
+                    let mut staged_caches: Vec<(
+                        usize,
+                        usize,
+                        Arc<crate::partition::Partition>,
+                        i64,
+                        Bytes,
+                    )> = Vec::with_capacity(total_partitions);
+
+                    for (topic_idx, t) in req.topic_data.into_iter().enumerate() {
+                        let is_authorized = self.authorizer.authorize(
+                            principal,
+                            client_host,
+                            AclResourceType::Topic,
+                            &t.topic,
+                            AclOperation::Write,
+                        );
+                        let mut part_responses = Vec::with_capacity(t.partitions.len());
+                        for (part_idx, p) in t.partitions.into_iter().enumerate() {
+                            if !is_authorized {
+                                part_responses.push(PartitionProduceResponse {
+                                    partition: p.partition,
+                                    error_code: KafkaErrorCode::TopicAuthorizationFailed,
+                                    base_offset: -1,
+                                    log_append_time_ms: -1,
+                                    log_start_offset: 0,
+                                });
+                                continue;
+                            }
+                            let tp = TopicPartition::new(&t.topic, p.partition);
+                            let partition = self.cluster_state.get_or_create_partition(&tp);
+
+                            if let Err(e) = &fault {
+                                error!("Chaos fault injected on Produce for {}: {}", tp, e);
+                                part_responses.push(PartitionProduceResponse {
+                                    partition: p.partition,
+                                    error_code: KafkaErrorCode::UnknownServer,
+                                    base_offset: -1,
+                                    log_append_time_ms: -1,
+                                    log_start_offset: 0,
+                                });
+                                continue;
+                            }
+
+                            if self.enable_schema_validation || p.has_compressed_records() {
+                                match p.decompressed_records() {
+                                    Err(e) => {
+                                        error!(
+                                            "Corrupted compressed record batch produced to {}: {}",
+                                            tp, e
+                                        );
+                                        part_responses.push(PartitionProduceResponse {
+                                            partition: p.partition,
+                                            error_code: KafkaErrorCode::CorruptMessage,
+                                            base_offset: -1,
+                                            log_append_time_ms: -1,
+                                            log_start_offset: 0,
+                                        });
+                                        continue;
+                                    }
+                                    Ok(decompressed) => {
+                                        let schema_valid = !self.enable_schema_validation
+                                            || self.validate_record_payloads(&decompressed);
+                                        drop(decompressed);
+                                        if !schema_valid {
+                                            error!(
+                                                "Schema validation failed for record produced to {}",
+                                                tp
+                                            );
+                                            part_responses.push(PartitionProduceResponse {
+                                                partition: p.partition,
+                                                error_code: KafkaErrorCode::InvalidRecord,
+                                                base_offset: -1,
+                                                log_append_time_ms: -1,
+                                                log_start_offset: 0,
+                                            });
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+
+                            let (base_off, patched, append_time) =
+                                partition.reserve_and_patch(p.records);
+                            let stream_id = partition.stream.stream_id();
+                            let start_off = partition.log_start_offset();
+                            wal_entries.push((stream_id, base_off, patched.clone()));
+                            staged_caches.push((topic_idx, part_idx, partition, base_off, patched));
+                            part_responses.push(PartitionProduceResponse {
+                                partition: p.partition,
+                                error_code: KafkaErrorCode::None,
+                                base_offset: base_off,
+                                log_append_time_ms: append_time,
+                                log_start_offset: start_off,
+                            });
+                        }
+
+                        topic_responses.push(TopicProduceResponse {
+                            topic: t.topic,
+                            partitions: part_responses,
                         });
                     }
 
-                    topic_responses.push(TopicProduceResponse {
-                        topic: t.topic,
-                        partitions: part_responses,
-                    });
+                    if !wal_entries.is_empty() {
+                        match self.cluster_state.wal().append_batch(wal_entries) {
+                            Ok(_) => {
+                                for (_, _, partition, base_off, patched) in staged_caches {
+                                    partition.stream.cache_record(base_off, patched);
+                                }
+                            }
+                            Err(e) => {
+                                error!("Failed batched WAL append on Produce: {}", e);
+                                for (topic_idx, part_idx, _, _, _) in staged_caches {
+                                    let pr = &mut topic_responses[topic_idx].partitions[part_idx];
+                                    pr.error_code = KafkaErrorCode::UnknownServer;
+                                    pr.base_offset = -1;
+                                    pr.log_append_time_ms = -1;
+                                    pr.log_start_offset = 0;
+                                }
+                            }
+                        }
+                    }
                 }
 
                 let resp = ProduceResponse {

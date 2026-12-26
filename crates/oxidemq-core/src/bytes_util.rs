@@ -37,8 +37,8 @@ const CRC32C_TABLES: [[u32; 256]; 8] = make_crc32c_tables();
 
 #[optimize(speed)]
 #[inline]
-fn compute_crc32c_sw(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
+fn compute_crc32c_sw_extend(initial_crc: u32, data: &[u8]) -> u32 {
+    let mut crc = initial_crc ^ 0xFFFF_FFFFu32;
     let (chunks, remainder) = data.as_chunks::<8>();
     for chunk in chunks {
         let low = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
@@ -61,9 +61,9 @@ fn compute_crc32c_sw(data: &[u8]) -> u32 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.2")]
 #[inline(always)]
-unsafe fn compute_crc32c_x86_sse42(data: &[u8]) -> u32 {
+unsafe fn compute_crc32c_x86_sse42_extend(initial_crc: u32, data: &[u8]) -> u32 {
     use std::arch::x86_64::{_mm_crc32_u64, _mm_crc32_u8};
-    let mut crc = 0xFFFF_FFFFu64;
+    let mut crc = (initial_crc ^ 0xFFFF_FFFFu32) as u64;
     let (chunks, remainder) = data.as_chunks::<8>();
     for chunk in chunks {
         crc = _mm_crc32_u64(crc, u64::from_le_bytes(*chunk));
@@ -78,9 +78,9 @@ unsafe fn compute_crc32c_x86_sse42(data: &[u8]) -> u32 {
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "crc")]
 #[inline(always)]
-unsafe fn compute_crc32c_aarch64_hw(data: &[u8]) -> u32 {
+unsafe fn compute_crc32c_aarch64_hw_extend(initial_crc: u32, data: &[u8]) -> u32 {
     use std::arch::aarch64::{__crc32cb, __crc32cd};
-    let mut crc = 0xFFFF_FFFFu32;
+    let mut crc = initial_crc ^ 0xFFFF_FFFFu32;
     let (chunks, remainder) = data.as_chunks::<8>();
     for chunk in chunks {
         crc = __crc32cd(crc, u64::from_le_bytes(*chunk));
@@ -91,26 +91,34 @@ unsafe fn compute_crc32c_aarch64_hw(data: &[u8]) -> u32 {
     crc ^ 0xFFFF_FFFFu32
 }
 
-/// Calculate CRC32C (Castagnoli) using hardware SSE4.2 / ARMv8 CRC intrinsics
-/// with a compile-time Slicing-by-8 software fallback (Kafka polynomial 0x1EDC6F41).
+/// Extends an existing CRC32C (Castagnoli) checksum with additional bytes using
+/// hardware SSE4.2 / ARMv8 CRC intrinsics with a Slicing-by-8 software fallback.
 #[inline]
 #[optimize(speed)]
-pub fn compute_crc32c(data: &[u8]) -> u32 {
+pub fn compute_crc32c_extend(initial_crc: u32, data: &[u8]) -> u32 {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("sse4.2") {
             // SAFETY: Checked SSE4.2 support at runtime.
-            return unsafe { compute_crc32c_x86_sse42(data) };
+            return unsafe { compute_crc32c_x86_sse42_extend(initial_crc, data) };
         }
     }
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("crc") {
             // SAFETY: Checked ARMv8 CRC extension at runtime.
-            return unsafe { compute_crc32c_aarch64_hw(data) };
+            return unsafe { compute_crc32c_aarch64_hw_extend(initial_crc, data) };
         }
     }
-    compute_crc32c_sw(data)
+    compute_crc32c_sw_extend(initial_crc, data)
+}
+
+/// Calculate CRC32C (Castagnoli) using hardware SSE4.2 / ARMv8 CRC intrinsics
+/// with a compile-time Slicing-by-8 software fallback (Kafka polynomial 0x1EDC6F41).
+#[inline]
+#[optimize(speed)]
+pub fn compute_crc32c(data: &[u8]) -> u32 {
+    compute_crc32c_extend(0, data)
 }
 
 /// An aligned memory buffer suitable for Linux `O_DIRECT` raw device I/O.
@@ -335,5 +343,22 @@ mod tests {
         let b = Bytes::from_static(b"0123456789");
         let sliced = slice_range(&b, 2, 4);
         assert_eq!(sliced.as_ref(), b"2345");
+    }
+
+    #[test]
+    fn test_crc32c_extend_matches_contiguous() {
+        let part1: Vec<u8> = (0..28u8).collect();
+        let part2: Vec<u8> = (0..4099).map(|i| (i * 31) as u8).collect();
+        let mut combined = Vec::with_capacity(part1.len() + part2.len());
+        combined.extend_from_slice(&part1);
+        combined.extend_from_slice(&part2);
+
+        let expected = compute_crc32c(&combined);
+        let extended = compute_crc32c_extend(compute_crc32c(&part1), &part2);
+        assert_eq!(extended, expected);
+        assert_eq!(
+            compute_crc32c_sw_extend(compute_crc32c_sw_extend(0, &part1), &part2),
+            expected
+        );
     }
 }

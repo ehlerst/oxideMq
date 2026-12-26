@@ -1,12 +1,13 @@
-use crate::frame::WalRecord;
+use crate::frame::{WalRecord, HEADER_SIZE};
 use crate::recovery::WalRecovery;
 use crate::segment::{WalSegment, WAL_FILE_EXTENSION};
 use crate::WalEngine;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use oxidemq_core::config::WalConfig;
 use oxidemq_core::error::{OxideMqError, Result};
 use std::fs;
+use std::io::IoSlice;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -19,6 +20,10 @@ enum WalMessage {
         stream_id: u64,
         offset: i64,
         data: Bytes,
+        resp: Sender<Result<u64>>,
+    },
+    AppendBatch {
+        entries: Vec<(u64, i64, Bytes)>,
         resp: Sender<Result<u64>>,
     },
     Flush {
@@ -120,7 +125,10 @@ impl FileWal {
         let max_batch_size = config.max_batch_records;
         let commit_window = Duration::from_micros(config.group_commit_window_micros);
 
-        let mut encode_buffer = BytesMut::with_capacity(128 * 1024);
+        let mut headers: Vec<[u8; HEADER_SIZE]> = Vec::with_capacity(max_batch_size.min(1024));
+        let mut payloads: Vec<Bytes> = Vec::with_capacity(max_batch_size.min(1024));
+        let mut pending_responses: Vec<(Sender<Result<u64>>, u64)> =
+            Vec::with_capacity(max_batch_size.min(1024));
 
         while let Ok(first_msg) = rx.recv() {
             match first_msg {
@@ -137,65 +145,108 @@ impl FileWal {
                     // For now acknowledge trim. Segment deletion is managed by compactor.
                     let _ = resp.send(Ok(()));
                 }
-                WalMessage::Append {
-                    stream_id,
-                    offset,
-                    data,
-                    resp,
-                } => {
-                    let mut batch = Vec::with_capacity(max_batch_size.min(1024));
-                    batch.push((stream_id, offset, data, resp));
+                first_write @ (WalMessage::Append { .. } | WalMessage::AppendBatch { .. }) => {
+                    headers.clear();
+                    payloads.clear();
+                    pending_responses.clear();
 
-                    // Non-blocking drain up to max_batch_size
-                    while batch.len() < max_batch_size {
+                    let mut push_write =
+                        |msg: WalMessage,
+                         headers: &mut Vec<[u8; HEADER_SIZE]>,
+                         payloads: &mut Vec<Bytes>,
+                         pending_responses: &mut Vec<(Sender<Result<u64>>, u64)>|
+                         -> bool {
+                            match msg {
+                                WalMessage::Append {
+                                    stream_id,
+                                    offset,
+                                    data,
+                                    resp,
+                                } => {
+                                    let seq = next_seq.fetch_add(1, Ordering::SeqCst);
+                                    headers.push(WalRecord::encode_header(
+                                        seq, stream_id, offset, &data,
+                                    ));
+                                    payloads.push(data);
+                                    pending_responses.push((resp, seq));
+                                    true
+                                }
+                                WalMessage::AppendBatch { entries, resp } => {
+                                    if entries.is_empty() {
+                                        let seq = next_seq.load(Ordering::SeqCst).saturating_sub(1);
+                                        let _ = resp.send(Ok(seq));
+                                        return true;
+                                    }
+                                    let count = entries.len() as u64;
+                                    let first_seq = next_seq.fetch_add(count, Ordering::SeqCst);
+                                    let mut last_seq = first_seq;
+                                    for (idx, (stream_id, offset, data)) in
+                                        entries.into_iter().enumerate()
+                                    {
+                                        let seq = first_seq + idx as u64;
+                                        last_seq = seq;
+                                        headers.push(WalRecord::encode_header(
+                                            seq, stream_id, offset, &data,
+                                        ));
+                                        payloads.push(data);
+                                    }
+                                    pending_responses.push((resp, last_seq));
+                                    true
+                                }
+                                WalMessage::Flush { resp } => {
+                                    let _ = resp.send(segment.sync());
+                                    true
+                                }
+                                WalMessage::Trim { resp, .. } => {
+                                    let _ = resp.send(Ok(()));
+                                    true
+                                }
+                                WalMessage::Shutdown => false,
+                            }
+                        };
+
+                    if !push_write(
+                        first_write,
+                        &mut headers,
+                        &mut payloads,
+                        &mut pending_responses,
+                    ) {
+                        let _ = segment.sync();
+                        return;
+                    }
+
+                    // Non-blocking drain up to max_batch_size records
+                    while payloads.len() < max_batch_size {
                         match rx.try_recv() {
-                            Ok(WalMessage::Append {
-                                stream_id,
-                                offset,
-                                data,
-                                resp,
-                            }) => {
-                                batch.push((stream_id, offset, data, resp));
-                            }
-                            Ok(WalMessage::Flush { resp }) => {
-                                let _ = resp.send(segment.sync());
-                            }
-                            Ok(WalMessage::Trim { resp, .. }) => {
-                                let _ = resp.send(Ok(()));
-                            }
-                            Ok(WalMessage::Shutdown) => {
-                                // Flush before exit
-                                let _ = segment.sync();
-                                return;
+                            Ok(msg) => {
+                                if !push_write(
+                                    msg,
+                                    &mut headers,
+                                    &mut payloads,
+                                    &mut pending_responses,
+                                ) {
+                                    let _ = segment.sync();
+                                    return;
+                                }
                             }
                             Err(_) => break,
                         }
                     }
 
                     // Optional short group commit window to amortize fsync when syncing to disk
-                    if sync_to_disk && batch.len() < 16 && !commit_window.is_zero() {
+                    if sync_to_disk && payloads.len() < 16 && !commit_window.is_zero() {
                         thread::sleep(commit_window);
-                        while batch.len() < max_batch_size {
+                        while payloads.len() < max_batch_size {
                             match rx.try_recv() {
-                                Ok(WalMessage::Append {
-                                    stream_id,
-                                    offset,
-                                    data,
-                                    resp,
-                                }) => {
-                                    batch.push((stream_id, offset, data, resp));
-                                }
                                 Ok(msg) => {
-                                    // Handle non-append immediately
-                                    match msg {
-                                        WalMessage::Flush { resp } => {
-                                            let _ = resp.send(segment.sync());
-                                        }
-                                        WalMessage::Trim { resp, .. } => {
-                                            let _ = resp.send(Ok(()));
-                                        }
-                                        WalMessage::Shutdown => return,
-                                        _ => {}
+                                    if !push_write(
+                                        msg,
+                                        &mut headers,
+                                        &mut payloads,
+                                        &mut pending_responses,
+                                    ) {
+                                        let _ = segment.sync();
+                                        return;
                                     }
                                 }
                                 Err(_) => break,
@@ -203,19 +254,21 @@ impl FileWal {
                         }
                     }
 
-                    // Encode all records in the batch contiguously
-                    encode_buffer.clear();
-                    let mut pending_responses = Vec::with_capacity(batch.len());
+                    // Zero-copy vectored write (writev): alternating 36-byte stack headers & Bytes slices
+                    let append_res = if payloads.is_empty() {
+                        Ok(segment.size)
+                    } else {
+                        let mut io_slices: Vec<IoSlice<'_>> =
+                            Vec::with_capacity(payloads.len() * 2);
+                        for (hdr, payload) in headers.iter().zip(payloads.iter()) {
+                            io_slices.push(IoSlice::new(hdr));
+                            if !payload.is_empty() {
+                                io_slices.push(IoSlice::new(payload.as_ref()));
+                            }
+                        }
+                        segment.append_vectored(&mut io_slices)
+                    };
 
-                    for (stream_id, offset, payload, resp) in batch {
-                        let seq = next_seq.fetch_add(1, Ordering::SeqCst);
-                        let record = WalRecord::new(seq, stream_id, offset, payload);
-                        record.encode(&mut encode_buffer);
-                        pending_responses.push((resp, seq));
-                    }
-
-                    // Append contiguous buffer to active segment
-                    let append_res = segment.append(&encode_buffer);
                     let sync_res = if append_res.is_ok() && sync_to_disk {
                         segment.sync()
                     } else {
@@ -226,14 +279,14 @@ impl FileWal {
 
                     match final_err {
                         None => {
-                            for (resp, seq) in pending_responses {
+                            for (resp, seq) in pending_responses.drain(..) {
                                 let _ = resp.send(Ok(seq));
                             }
                         }
                         Some(e) => {
                             error!("WAL append failed during group commit: {}", e);
                             let err_msg = e.to_string();
-                            for (resp, _) in pending_responses {
+                            for (resp, _) in pending_responses.drain(..) {
                                 let _ = resp.send(Err(OxideMqError::Storage(err_msg.clone())));
                             }
                         }
@@ -334,13 +387,37 @@ impl FileWal {
 }
 
 impl WalEngine for FileWal {
+    #[optimize(speed)]
     fn append(&self, stream_id: u64, offset: i64, data: &[u8]) -> Result<u64> {
+        self.append_bytes(stream_id, offset, Bytes::copy_from_slice(data))
+    }
+
+    #[optimize(speed)]
+    fn append_bytes(&self, stream_id: u64, offset: i64, data: Bytes) -> Result<u64> {
         let (resp_tx, resp_rx) = bounded(1);
         self.tx
             .send(WalMessage::Append {
                 stream_id,
                 offset,
-                data: Bytes::copy_from_slice(data),
+                data,
+                resp: resp_tx,
+            })
+            .map_err(|_| OxideMqError::Storage("WAL worker channel disconnected".to_string()))?;
+
+        resp_rx
+            .recv()
+            .map_err(|_| OxideMqError::Storage("WAL worker dropped response channel".to_string()))?
+    }
+
+    #[optimize(speed)]
+    fn append_batch(&self, entries: Vec<(u64, i64, Bytes)>) -> Result<u64> {
+        if entries.is_empty() {
+            return Ok(self.next_seq.load(Ordering::SeqCst).saturating_sub(1));
+        }
+        let (resp_tx, resp_rx) = bounded(1);
+        self.tx
+            .send(WalMessage::AppendBatch {
+                entries,
                 resp: resp_tx,
             })
             .map_err(|_| OxideMqError::Storage("WAL worker channel disconnected".to_string()))?;
@@ -461,5 +538,45 @@ mod tests {
         // Purge old segments
         let purged = wal.purge_segments_before(5).unwrap();
         assert!(purged > 0);
+    }
+
+    #[test]
+    fn test_file_wal_append_batch_vectored_and_recovery() {
+        let dir = tempdir().unwrap();
+        let config = WalConfig {
+            dir: dir.path().to_path_buf(),
+            max_segment_size_bytes: 1024 * 1024,
+            group_commit_window_micros: 0,
+            max_batch_records: 100,
+            sync_to_disk: true,
+            direct_io: false,
+        };
+
+        {
+            let wal = FileWal::open(config.clone()).unwrap();
+            let entries = vec![
+                (10, 0, Bytes::from_static(b"batch-rec-0")),
+                (11, 0, Bytes::from_static(b"batch-rec-1")),
+                (10, 1, Bytes::from(vec![0xABu8; 4096])),
+                (12, 0, Bytes::new()),
+            ];
+            let last_seq = wal.append_batch(entries).unwrap();
+            assert_eq!(last_seq, 4);
+            assert_eq!(wal.next_seq(), 5);
+        }
+
+        // Verify crash recovery validates CRC32C of every vectored frame
+        let wal = FileWal::open(config).unwrap();
+        assert_eq!(wal.next_seq(), 5);
+        let s10 = wal.read_stream(10, 0, 16 * 1024).unwrap();
+        assert_eq!(s10.len(), 2);
+        assert_eq!(s10[0].payload.as_ref(), b"batch-rec-0");
+        assert_eq!(s10[1].payload.len(), 4096);
+        let s11 = wal.read_stream(11, 0, 1024).unwrap();
+        assert_eq!(s11.len(), 1);
+        assert_eq!(s11[0].payload.as_ref(), b"batch-rec-1");
+        let s12 = wal.read_stream(12, 0, 1024).unwrap();
+        assert_eq!(s12.len(), 1);
+        assert!(s12[0].payload.is_empty());
     }
 }

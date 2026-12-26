@@ -603,6 +603,12 @@ impl ClusterState {
         self.partitions.read().values().cloned().collect()
     }
 
+    /// Returns a reference to the shared WAL engine backing all partitions.
+    #[inline]
+    pub fn wal(&self) -> &Arc<dyn WalEngine> {
+        &self.wal
+    }
+
     pub fn reset(&self) {
         self.topics.write().clear();
         self.partitions.write().clear();

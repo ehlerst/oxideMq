@@ -79,6 +79,33 @@ impl Partition {
         }
     }
 
+    /// Atomically reserves the partition's next offset, patches Kafka v2 record batches,
+    /// tracks transactional metadata, and returns `(base_offset, patched_records, log_append_time_ms)`
+    /// without writing to the WAL yet (used for multi-partition batched WAL commits).
+    #[optimize(speed)]
+    pub fn reserve_and_patch(&self, records: Bytes) -> (i64, Bytes, i64) {
+        let _guard = self.append_lock.lock();
+        let base_offset = self.stream.next_offset();
+        let (patched_records, count) = patch_record_batches(records, base_offset);
+        if patched_records.len() >= 61 && patched_records[16] == 2 {
+            let attr = i16::from_be_bytes(patched_records[21..23].try_into().unwrap());
+            let is_tx = (attr & 0x0010) != 0;
+            let is_ctrl = (attr & 0x0020) != 0;
+            let pid = i64::from_be_bytes(patched_records[39..47].try_into().unwrap());
+            if is_tx && !is_ctrl && pid != -1 {
+                self.ongoing_txns.write().entry(pid).or_insert(base_offset);
+            }
+        }
+        let reserved = self.stream.reserve_offset(count);
+        debug_assert_eq!(reserved, base_offset);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+
+        (base_offset, patched_records, now)
+    }
+
     /// Appends incoming batch records to the partition's underlying S3Stream.
     /// Returns `(base_offset, log_append_time_ms)`.
     #[optimize(speed)]
