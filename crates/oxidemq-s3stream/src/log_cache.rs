@@ -340,6 +340,10 @@ impl LogCache {
         self.current_bytes.load(Ordering::Relaxed)
     }
 
+    pub fn max_size_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
     pub fn hit_count(&self) -> u64 {
         self.hits.load(Ordering::Relaxed)
     }

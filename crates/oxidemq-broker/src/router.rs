@@ -752,6 +752,25 @@ impl ClusterState {
         self.partitions.read().values().map(|tp| tp.len()).sum()
     }
 
+    /// Returns the number of currently active topics without allocating a topic list.
+    pub fn topic_count(&self) -> usize {
+        let topics = self.topics.read();
+        let partitions = self.partitions.read();
+        let mut count = topics.len();
+        for (name, parts) in partitions.iter() {
+            if !parts.is_empty() && !topics.contains_key(name) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Returns a reference to the Tier 1 `LogCache` backing all streams.
+    #[inline]
+    pub fn log_cache(&self) -> &Arc<LogCache> {
+        &self.log_cache
+    }
+
     /// Returns a snapshot of all currently provisioned partitions.
     pub fn all_partitions(&self) -> Vec<Arc<Partition>> {
         let guard = self.partitions.read();

@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand};
 use oxidemq_broker::chaos::{ChaosEngine, ChaosRule, FaultTarget};
 use oxidemq_broker::coordinator::GroupCoordinator;
 use oxidemq_broker::handler::BrokerEngine;
+use oxidemq_broker::metrics::BrokerMetrics;
 use oxidemq_broker::router::ClusterState;
 use oxidemq_broker::sasl::{SaslAuthenticator, SaslMechanism};
 use oxidemq_broker::schema_registry::SchemaRegistry;
@@ -12,7 +13,8 @@ use oxidemq_s3stream::client::{MemoryObjectStorage, ObjectStorage, S3ClientStora
 use oxidemq_s3stream::log_cache::LogCache;
 use oxidemq_server::admin::{create_admin_router, AppState};
 use oxidemq_server::otlp::{
-    resolve_otlp_endpoint, spawn_otlp_exporter, OtlpConfig, OtlpExporterGuard,
+    resolve_otlp_endpoint, resolve_otlp_metrics_endpoint, spawn_otlp_exporter,
+    spawn_otlp_metrics_exporter, OtlpConfig, OtlpExporterGuard, OtlpMetricsConfig,
 };
 use oxidemq_server::schema_registry_http::{
     create_schema_registry_router, create_schema_registry_routes,
@@ -107,6 +109,14 @@ struct Cli {
     #[arg(long, env = "OXIDEMQ_OTLP_ENDPOINT")]
     otlp_endpoint: Option<String>,
 
+    /// Optional OTLP/HTTP JSON metrics endpoint (e.g. http://collector:4318)
+    #[arg(long, env = "OXIDEMQ_OTLP_METRICS_ENDPOINT")]
+    otlp_metrics_endpoint: Option<String>,
+
+    /// Export interval in seconds for OTLP metrics (minimum 1s)
+    #[arg(long, default_value_t = 10, env = "OXIDEMQ_OTLP_METRICS_INTERVAL_SECS")]
+    otlp_metrics_interval_secs: u64,
+
     /// Service name reported in OTLP resource attributes (`service.name`)
     #[arg(long, default_value = "oxidemq", env = "OXIDEMQ_OTLP_SERVICE_NAME")]
     otlp_service_name: String,
@@ -161,6 +171,12 @@ enum Commands {
         /// Optional OTLP/HTTP JSON logs endpoint (e.g. http://collector:4318 or http://loki:3100/otlp)
         #[arg(long, env = "OXIDEMQ_OTLP_ENDPOINT")]
         otlp_endpoint: Option<String>,
+        /// Optional OTLP/HTTP JSON metrics endpoint (e.g. http://collector:4318)
+        #[arg(long, env = "OXIDEMQ_OTLP_METRICS_ENDPOINT")]
+        otlp_metrics_endpoint: Option<String>,
+        /// Export interval in seconds for OTLP metrics (minimum 1s)
+        #[arg(long, default_value_t = 10, env = "OXIDEMQ_OTLP_METRICS_INTERVAL_SECS")]
+        otlp_metrics_interval_secs: u64,
         /// Service name reported in OTLP resource attributes (`service.name`)
         #[arg(long, default_value = "oxidemq", env = "OXIDEMQ_OTLP_SERVICE_NAME")]
         otlp_service_name: String,
@@ -285,6 +301,9 @@ struct ServerOptions {
     enable_acls: bool,
     super_users: String,
     allow_everyone_if_no_acl_found: bool,
+    otlp_metrics_endpoint: Option<String>,
+    otlp_metrics_interval_secs: u64,
+    otlp_service_name: String,
 }
 
 impl From<&Cli> for ServerOptions {
@@ -307,6 +326,9 @@ impl From<&Cli> for ServerOptions {
             enable_acls: cli.enable_acls,
             super_users: cli.super_users.clone(),
             allow_everyone_if_no_acl_found: cli.allow_everyone_if_no_acl_found,
+            otlp_metrics_endpoint: cli.otlp_metrics_endpoint.clone(),
+            otlp_metrics_interval_secs: cli.otlp_metrics_interval_secs,
+            otlp_service_name: cli.otlp_service_name.clone(),
         }
     }
 }
@@ -374,7 +396,9 @@ async fn run_cli_command(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             allow_everyone_if_no_acl_found,
             host,
             otlp_endpoint: _,
-            otlp_service_name: _,
+            otlp_metrics_endpoint,
+            otlp_metrics_interval_secs,
+            otlp_service_name,
         }) => {
             let opts = ServerOptions {
                 host,
@@ -394,6 +418,9 @@ async fn run_cli_command(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 enable_acls,
                 super_users,
                 allow_everyone_if_no_acl_found,
+                otlp_metrics_endpoint: otlp_metrics_endpoint.or(cli.otlp_metrics_endpoint),
+                otlp_metrics_interval_secs,
+                otlp_service_name,
             };
             run_server(opts).await?;
         }
@@ -425,6 +452,9 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
         enable_acls,
         super_users,
         allow_everyone_if_no_acl_found,
+        otlp_metrics_endpoint,
+        otlp_metrics_interval_secs,
+        otlp_service_name,
     } = opts;
 
     let config = OxideConfig::default();
@@ -523,6 +553,41 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
         block_cache,
     ));
 
+    let metrics = Arc::new(BrokerMetrics::new());
+
+    let otlp_metrics_guard = match resolve_otlp_metrics_endpoint(otlp_metrics_endpoint) {
+        Some(raw) => {
+            match OtlpMetricsConfig::from_endpoint(
+                &raw,
+                &otlp_service_name,
+                otlp_metrics_interval_secs,
+            ) {
+                Ok(cfg) => {
+                    info!(
+                        "OTLP/HTTP JSON metrics export enabled -> {} (interval={}s, service.name={})",
+                        cfg.endpoint.display_url,
+                        cfg.export_interval.as_secs(),
+                        otlp_service_name
+                    );
+                    Some(spawn_otlp_metrics_exporter(
+                        cfg,
+                        Arc::clone(&cluster_state),
+                        Arc::clone(&metrics),
+                        start_time,
+                    ))
+                }
+                Err(err) => {
+                    println!(
+                        "[oxidemq][otlp-metrics] {}; continuing without OTLP metrics export",
+                        err
+                    );
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+
     if s3_uploader_enabled {
         let upload_interval_ms = std::env::var("OXIDEMQ_S3_UPLOAD_INTERVAL_MS")
             .ok()
@@ -538,6 +603,7 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
             .unwrap_or(4)
             .max(1);
         let uploader_state = Arc::clone(&cluster_state);
+        let uploader_metrics = Arc::clone(&metrics);
         info!(
             "Spawning background S3Stream uploader (interval={}ms, batch_bytes={}, concurrency={})",
             upload_interval_ms, batch_bytes, max_concurrency
@@ -557,13 +623,17 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
                     let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
                         break;
                     };
+                    let task_metrics = Arc::clone(&uploader_metrics);
                     tokio::task::spawn_blocking(move || {
                         let _permit = permit;
                         while stream.next_offset() > stream.uploaded_offset() {
                             match stream.flush_to_s3(batch_bytes) {
-                                Ok(Some(_)) => {}
+                                Ok(Some((_key, uploaded_bytes))) => {
+                                    task_metrics.record_s3_upload(uploaded_bytes as u64);
+                                }
                                 Ok(None) => break,
                                 Err(e) => {
+                                    task_metrics.record_s3_upload_error();
                                     warn!(
                                         "S3Stream upload failed for stream {}: {}",
                                         stream.stream_id(),
@@ -628,6 +698,7 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
     let broker_engine = Arc::new(
         BrokerEngine::new(Arc::clone(&cluster_state), Arc::clone(&coordinator))
             .with_chaos(Arc::clone(&chaos))
+            .with_metrics(Arc::clone(&metrics))
             .with_schema_registry(Arc::clone(&schema_registry))
             .with_authenticator(authenticator)
             .with_authorizer(authorizer)
@@ -782,6 +853,10 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
         }
     }
 
+    if let Some(guard) = otlp_metrics_guard {
+        guard.shutdown().await;
+    }
+
     Ok(())
 }
 
@@ -866,6 +941,10 @@ mod tests {
             "127.0.0.1",
             "--otlp-endpoint",
             "http://127.0.0.1:3100/otlp",
+            "--otlp-metrics-endpoint",
+            "http://127.0.0.1:4318",
+            "--otlp-metrics-interval-secs",
+            "5",
             "--otlp-service-name",
             "oxidemq-bench",
         ])
@@ -881,6 +960,8 @@ mod tests {
                 enable_schema_validation,
                 host,
                 otlp_endpoint,
+                otlp_metrics_endpoint,
+                otlp_metrics_interval_secs,
                 otlp_service_name,
                 ..
             }) => {
@@ -893,6 +974,11 @@ mod tests {
                 assert!(enable_schema_validation);
                 assert_eq!(host, "127.0.0.1");
                 assert_eq!(otlp_endpoint.as_deref(), Some("http://127.0.0.1:3100/otlp"));
+                assert_eq!(
+                    otlp_metrics_endpoint.as_deref(),
+                    Some("http://127.0.0.1:4318")
+                );
+                assert_eq!(otlp_metrics_interval_secs, 5);
                 assert_eq!(otlp_service_name, "oxidemq-bench");
             }
             _ => panic!("Expected Start command"),
@@ -1011,6 +1097,8 @@ mod tests {
             allow_everyone_if_no_acl_found: false,
             host: "127.0.0.1".into(),
             otlp_endpoint: None,
+            otlp_metrics_endpoint: None,
+            otlp_metrics_interval_secs: 10,
             otlp_service_name: "oxidemq".into(),
         };
         assert!(run_cli_command(cli_status).await.is_ok());
@@ -1037,6 +1125,8 @@ mod tests {
             allow_everyone_if_no_acl_found: false,
             host: "127.0.0.1".into(),
             otlp_endpoint: None,
+            otlp_metrics_endpoint: None,
+            otlp_metrics_interval_secs: 10,
             otlp_service_name: "oxidemq".into(),
         };
         assert!(run_cli_command(cli_dump).await.is_ok());
@@ -1067,6 +1157,8 @@ mod tests {
                 allow_everyone_if_no_acl_found: false,
                 host: "127.0.0.1".into(),
                 otlp_endpoint: None,
+                otlp_metrics_endpoint: None,
+                otlp_metrics_interval_secs: 10,
                 otlp_service_name: "oxidemq".into(),
             };
             assert!(run_cli_command(cli_chaos).await.is_ok());
