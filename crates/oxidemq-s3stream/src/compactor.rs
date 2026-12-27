@@ -65,10 +65,21 @@ impl StreamCompactor {
         let mut min_offset = i64::MAX;
         let mut max_offset = i64::MIN;
         let mut total_records = 0;
+        let mut accumulated_bytes: usize = 0;
 
         for meta in &objects {
             let raw_data = self.storage.get_object(&meta.key)?;
-            let blocks = S3ObjectCodec::decode_all(&raw_data)?;
+            let raw_len = raw_data.len();
+
+            // Guard against recovered `.data` objects whose size_bytes was unknown (0):
+            // never merge past `target_object_size` once we already have >= 2 objects.
+            if keys_to_delete.len() >= 2
+                && accumulated_bytes.saturating_add(raw_len) > self.target_object_size
+            {
+                break;
+            }
+
+            let blocks = S3ObjectCodec::decode_all_bytes(raw_data)?;
 
             for block in blocks {
                 if block.start_offset < min_offset {
@@ -81,10 +92,15 @@ impl StreamCompactor {
                 merged_blocks.push(block);
             }
 
+            accumulated_bytes = accumulated_bytes.saturating_add(raw_len);
             keys_to_delete.push(meta.key.clone());
+
+            if keys_to_delete.len() >= 2 && accumulated_bytes >= self.target_object_size {
+                break;
+            }
         }
 
-        if merged_blocks.is_empty() {
+        if keys_to_delete.len() < 2 || merged_blocks.is_empty() {
             return Ok(None);
         }
 

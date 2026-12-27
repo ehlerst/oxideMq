@@ -726,7 +726,7 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
         let compact_target_bytes = std::env::var("OXIDEMQ_S3_COMPACT_TARGET_BYTES")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(64 * 1024 * 1024);
+            .unwrap_or(32 * 1024 * 1024);
         let compactor = Arc::new(StreamCompactor::new(
             Arc::clone(&storage),
             compact_target_bytes,

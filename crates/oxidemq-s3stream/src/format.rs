@@ -106,14 +106,23 @@ impl S3ObjectCodec {
         buf.freeze()
     }
 
-    /// Decodes all data blocks from a full S3 object payload.
+    /// Decodes all data blocks from a full S3 object payload (borrowing slice).
+    #[optimize(speed)]
     pub fn decode_all(data: &[u8]) -> Result<Vec<S3DataBlock>> {
-        if data.len() < 8 {
+        Self::decode_all_bytes(Bytes::copy_from_slice(data))
+    }
+
+    /// Zero-copy decodes all data blocks from an owned `Bytes` S3 object payload.
+    /// Verifies hardware CRC32C for every block and slices each payload directly out of `data`
+    /// with zero `memcpy`.
+    #[optimize(speed)]
+    pub fn decode_all_bytes(data: Bytes) -> Result<Vec<S3DataBlock>> {
+        let slice = data.as_ref();
+        if slice.len() < 8 {
             return Err(OxideMqError::Storage("S3 object too small".to_string()));
         }
 
-        let mut cursor = data;
-        let magic = cursor.get_u32();
+        let magic = u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]);
         if magic != S3_OBJECT_MAGIC {
             return Err(OxideMqError::Storage(format!(
                 "Invalid S3 object magic: 0x{:08X}",
@@ -121,7 +130,7 @@ impl S3ObjectCodec {
             )));
         }
 
-        let version = cursor.get_u16();
+        let version = u16::from_be_bytes([slice[4], slice[5]]);
         if version != S3_OBJECT_VERSION {
             return Err(OxideMqError::Storage(format!(
                 "Unsupported S3 object version: {}",
@@ -129,30 +138,33 @@ impl S3ObjectCodec {
             )));
         }
 
-        let block_count = cursor.get_u16() as usize;
+        let block_count = u16::from_be_bytes([slice[6], slice[7]]) as usize;
         let mut blocks = Vec::with_capacity(block_count);
+        let mut pos = 8usize;
 
         for _ in 0..block_count {
-            if cursor.len() < BLOCK_HEADER_SIZE {
+            if slice.len().saturating_sub(pos) < BLOCK_HEADER_SIZE {
                 return Err(OxideMqError::Storage(
                     "Truncated block header in S3 object".to_string(),
                 ));
             }
 
-            let stream_id = cursor.get_u64();
-            let start_offset = cursor.get_i64();
-            let end_offset = cursor.get_i64();
-            let record_count = cursor.get_u32();
-            let data_len = cursor.get_u32() as usize;
-            let expected_crc = cursor.get_u32();
+            let stream_id = u64::from_be_bytes(slice[pos..pos + 8].try_into().unwrap());
+            let start_offset = i64::from_be_bytes(slice[pos + 8..pos + 16].try_into().unwrap());
+            let end_offset = i64::from_be_bytes(slice[pos + 16..pos + 24].try_into().unwrap());
+            let record_count = u32::from_be_bytes(slice[pos + 24..pos + 28].try_into().unwrap());
+            let data_len =
+                u32::from_be_bytes(slice[pos + 28..pos + 32].try_into().unwrap()) as usize;
+            let expected_crc = u32::from_be_bytes(slice[pos + 32..pos + 36].try_into().unwrap());
+            pos += BLOCK_HEADER_SIZE;
 
-            if cursor.len() < data_len {
+            if slice.len().saturating_sub(pos) < data_len {
                 return Err(OxideMqError::Storage(
                     "Truncated block data in S3 object".to_string(),
                 ));
             }
 
-            let block_bytes = &cursor[..data_len];
+            let block_bytes = &slice[pos..pos + data_len];
             let actual_crc = compute_crc32c(block_bytes);
             if actual_crc != expected_crc {
                 return Err(OxideMqError::CorruptedRecord {
@@ -161,8 +173,9 @@ impl S3ObjectCodec {
                 });
             }
 
-            let block_data = Bytes::copy_from_slice(block_bytes);
-            cursor.advance(data_len);
+            // Zero-copy refcounted slice straight out of the S3 object Bytes buffer
+            let block_data = data.slice(pos..pos + data_len);
+            pos += data_len;
 
             blocks.push(S3DataBlock::new(
                 stream_id,
