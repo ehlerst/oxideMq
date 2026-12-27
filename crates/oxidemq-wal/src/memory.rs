@@ -184,6 +184,20 @@ impl WalEngine for MemoryWal {
 
         Ok(())
     }
+
+    fn read_stream(
+        &self,
+        stream_id: u64,
+        start_offset: i64,
+        max_bytes: usize,
+    ) -> Result<Vec<WalRecord>> {
+        Ok(MemoryWal::read_stream(
+            self,
+            stream_id,
+            start_offset,
+            max_bytes,
+        ))
+    }
 }
 
 #[cfg(test)]

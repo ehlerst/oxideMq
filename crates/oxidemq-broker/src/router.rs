@@ -11,12 +11,13 @@ use oxidemq_s3stream::log_cache::LogCache;
 use oxidemq_s3stream::stream::S3Stream;
 use oxidemq_wal::WalEngine;
 use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Configuration and metadata registration for an explicitly created topic.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TopicRegistration {
     pub name: String,
     pub num_partitions: i32,
@@ -120,6 +121,7 @@ pub struct ClusterState {
     log_cache: Arc<LogCache>,
     block_cache: Arc<BlockCache>,
     next_stream_id: AtomicU64,
+    metadata_version: AtomicU64,
 }
 
 impl ClusterState {
@@ -146,7 +148,19 @@ impl ClusterState {
             log_cache,
             block_cache,
             next_stream_id: AtomicU64::new(100),
+            metadata_version: AtomicU64::new(0),
         }
+    }
+
+    /// Monotonic counter incremented whenever cluster topology (topics/partitions) changes.
+    #[inline]
+    pub fn metadata_version(&self) -> u64 {
+        self.metadata_version.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn bump_metadata_version(&self) {
+        self.metadata_version.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Retrieves an existing partition or automatically provisions one backed by a new S3Stream.
@@ -190,7 +204,66 @@ impl ClusterState {
             topic_parts.insert(partition, Arc::clone(&part));
             write_guard.insert(topic.to_string(), topic_parts);
         }
+        self.bump_metadata_version();
         part
+    }
+
+    /// Restores a partition during startup recovery using its exact previously assigned
+    /// `stream_id` and `log_start_offset`, ensuring `next_stream_id` never collides.
+    pub fn restore_partition(
+        &self,
+        topic: &str,
+        partition: i32,
+        stream_id: u64,
+        log_start_offset: i64,
+    ) -> Arc<Partition> {
+        self.set_next_stream_id_at_least(stream_id.saturating_add(1));
+        let mut write_guard = self.partitions.write();
+        if let Some(topic_parts) = write_guard.get(topic) {
+            if let Some(existing) = topic_parts.get(partition) {
+                return Arc::clone(existing);
+            }
+        }
+
+        let stream = Arc::new(S3Stream::new(
+            stream_id,
+            log_start_offset,
+            Arc::clone(&self.wal),
+            Arc::clone(&self.storage),
+            Arc::clone(&self.log_cache),
+            Arc::clone(&self.block_cache),
+        ));
+        let tp = TopicPartition::new(topic, partition);
+        let part = Arc::new(Partition::new(tp, stream));
+        if let Some(topic_parts) = write_guard.get_mut(topic) {
+            topic_parts.insert(partition, Arc::clone(&part));
+        } else {
+            let mut topic_parts = TopicPartitions::default();
+            topic_parts.insert(partition, Arc::clone(&part));
+            write_guard.insert(topic.to_string(), topic_parts);
+        }
+        part
+    }
+
+    /// Advances `next_stream_id` to at least `min_next` so newly provisioned partitions
+    /// never reuse a recovered stream ID.
+    pub fn set_next_stream_id_at_least(&self, min_next: u64) {
+        self.next_stream_id.fetch_max(min_next, Ordering::SeqCst);
+    }
+
+    /// Returns the current `next_stream_id` watermark.
+    pub fn next_stream_id(&self) -> u64 {
+        self.next_stream_id.load(Ordering::SeqCst)
+    }
+
+    /// Returns a snapshot of all explicit topic registrations.
+    pub fn dump_topic_registrations(&self) -> Vec<TopicRegistration> {
+        self.topics.read().values().cloned().collect()
+    }
+
+    /// Restores an explicit topic registration during startup recovery.
+    pub fn restore_topic_registration(&self, reg: TopicRegistration) {
+        self.topics.write().insert(reg.name.clone(), reg);
     }
 
     /// Resolves a batch of partitions for a single topic under **one** read-lock
@@ -344,6 +417,7 @@ impl ClusterState {
             return Err(KafkaErrorCode::UnknownTopicOrPartition);
         }
 
+        self.bump_metadata_version();
         Ok(())
     }
 
@@ -790,10 +864,17 @@ impl ClusterState {
         &self.wal
     }
 
+    /// Returns a reference to the shared object storage backend (S3 / memory).
+    #[inline]
+    pub fn storage(&self) -> &Arc<dyn ObjectStorage> {
+        &self.storage
+    }
+
     pub fn reset(&self) {
         self.topics.write().clear();
         self.partitions.write().clear();
         self.next_stream_id.store(100, Ordering::SeqCst);
+        self.bump_metadata_version();
     }
 
     pub fn dump_partition_snapshots(&self) -> Vec<crate::state::PartitionSnapshot> {

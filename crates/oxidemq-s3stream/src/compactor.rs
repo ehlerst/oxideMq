@@ -19,16 +19,41 @@ impl StreamCompactor {
         }
     }
 
-    /// Compacts small S3 objects for a stream if there are 2 or more eligible objects.
+    /// Compacts a contiguous run of small S3 objects for a stream (up to `target_object_size`)
+    /// if there are 2 or more eligible objects.
     pub fn compact_stream(&self, stream: &S3Stream) -> Result<Option<S3ObjectMeta>> {
+        let _compact_guard = stream.compact_lock.lock();
+
         let objects: Vec<S3ObjectMeta> = {
-            // Check if stream has multiple objects smaller than target
             let s3_objs = stream.s3_objects.read();
-            s3_objs
-                .iter()
-                .filter(|m| m.size_bytes < self.target_object_size)
-                .cloned()
-                .collect()
+            let mut sorted: Vec<S3ObjectMeta> = s3_objs.iter().cloned().collect();
+            sorted.sort_by_key(|m| m.start_offset);
+
+            // Pick the first contiguous run of >= 2 small objects, bounded by target_object_size
+            let mut run: Vec<S3ObjectMeta> = Vec::new();
+            let mut run_bytes: usize = 0;
+
+            for meta in sorted {
+                if meta.size_bytes < self.target_object_size {
+                    if !run.is_empty()
+                        && run_bytes.saturating_add(meta.size_bytes) > self.target_object_size
+                    {
+                        if run.len() >= 2 {
+                            break;
+                        }
+                        run.clear();
+                        run_bytes = 0;
+                    }
+                    run_bytes = run_bytes.saturating_add(meta.size_bytes);
+                    run.push(meta);
+                } else if run.len() >= 2 {
+                    break;
+                } else {
+                    run.clear();
+                    run_bytes = 0;
+                }
+            }
+            run
         };
 
         if objects.len() < 2 {

@@ -253,6 +253,8 @@ mod tests {
         let snapshot = ClusterStateSnapshot {
             cluster_id: "test-cluster".into(),
             node_id: 1,
+            next_stream_id: 100,
+            topics: vec![],
             partitions: vec![],
             consumer_groups: vec![],
             timestamp_ms: 123456789,

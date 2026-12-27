@@ -24,6 +24,8 @@ pub struct BrokerMetricsSnapshot {
     pub s3_uploads_total: u64,
     pub s3_upload_bytes_total: u64,
     pub s3_upload_errors_total: u64,
+    pub s3_compactions_total: u64,
+    pub wal_segments_purged_total: u64,
 }
 
 /// Lock-free atomic metrics registry shared across `BrokerEngine` and background workers.
@@ -42,6 +44,8 @@ pub struct BrokerMetrics {
     s3_uploads_total: AtomicU64,
     s3_upload_bytes_total: AtomicU64,
     s3_upload_errors_total: AtomicU64,
+    s3_compactions_total: AtomicU64,
+    wal_segments_purged_total: AtomicU64,
 }
 
 /// RAII guard that decrements `connections_active` when a client connection ends.
@@ -109,6 +113,19 @@ impl BrokerMetrics {
         self.s3_upload_errors_total.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[inline(always)]
+    pub fn record_s3_compaction(&self) {
+        self.s3_compactions_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub fn record_wal_segments_purged(&self, count: u64) {
+        if count > 0 {
+            self.wal_segments_purged_total
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
     /// Tracks an active connection and returns a guard that decrements the active
     /// connection gauge automatically on drop.
     #[inline]
@@ -136,6 +153,8 @@ impl BrokerMetrics {
             s3_uploads_total: self.s3_uploads_total.load(Ordering::Relaxed),
             s3_upload_bytes_total: self.s3_upload_bytes_total.load(Ordering::Relaxed),
             s3_upload_errors_total: self.s3_upload_errors_total.load(Ordering::Relaxed),
+            s3_compactions_total: self.s3_compactions_total.load(Ordering::Relaxed),
+            wal_segments_purged_total: self.wal_segments_purged_total.load(Ordering::Relaxed),
         }
     }
 }

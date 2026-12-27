@@ -6,10 +6,12 @@ use oxidemq_broker::metrics::BrokerMetrics;
 use oxidemq_broker::router::ClusterState;
 use oxidemq_broker::sasl::{SaslAuthenticator, SaslMechanism};
 use oxidemq_broker::schema_registry::SchemaRegistry;
+use oxidemq_broker::state::{ClusterStateSnapshot, CLUSTER_METADATA_FILENAME};
 use oxidemq_broker::AclAuthorizer;
 use oxidemq_core::config::{OxideConfig, WalConfig};
 use oxidemq_s3stream::block_cache::BlockCache;
 use oxidemq_s3stream::client::{MemoryObjectStorage, ObjectStorage, S3ClientStorage};
+use oxidemq_s3stream::compactor::StreamCompactor;
 use oxidemq_s3stream::log_cache::LogCache;
 use oxidemq_server::admin::{create_admin_router, AppState};
 use oxidemq_server::otlp::{
@@ -471,6 +473,7 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
         .unwrap_or_default()
         .to_ascii_lowercase();
     let wal_dir_env = std::env::var("OXIDEMQ_WAL_DIR").ok();
+    let mut active_wal_dir: Option<PathBuf> = None;
     let wal: Arc<dyn WalEngine> = if storage_engine == "file" || wal_dir_env.is_some() {
         let dir = wal_dir_env
             .map(PathBuf::from)
@@ -493,10 +496,14 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
             "Initializing FileWal at {:?} (sync_to_disk={}, direct_io={})",
             dir, sync_to_disk, direct_io
         );
+        active_wal_dir = Some(dir);
         Arc::new(FileWal::open(wal_cfg).expect("Failed to initialize FileWal"))
     } else {
         Arc::new(MemoryWal::new())
     };
+    let metadata_path: Option<PathBuf> = active_wal_dir
+        .as_ref()
+        .map(|d| d.join(CLUSTER_METADATA_FILENAME));
 
     let mut s3_uploader_enabled = false;
     let storage: Arc<dyn ObjectStorage> = if let Ok(bucket) = std::env::var("OXIDEMQ_S3_BUCKET") {
@@ -547,11 +554,44 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
         &advertised_host,
         advertised_port,
         config.broker.cluster_id.clone(),
-        wal,
-        storage,
+        Arc::clone(&wal),
+        Arc::clone(&storage),
         log_cache,
         block_cache,
     ));
+    let coordinator = Arc::new(GroupCoordinator::new());
+
+    // 1b. Crash / Restart Recovery from persisted metadata, S3 objects, and unuploaded WAL segments
+    if metadata_path.is_some() || s3_uploader_enabled {
+        let rec_cluster = Arc::clone(&cluster_state);
+        let rec_coord = Arc::clone(&coordinator);
+        let rec_meta_path = metadata_path.clone();
+        match tokio::task::spawn_blocking(move || {
+            ClusterStateSnapshot::recover_cluster(
+                &rec_cluster,
+                &rec_coord,
+                rec_meta_path.as_deref(),
+                s3_uploader_enabled,
+            )
+        })
+        .await
+        {
+            Ok(Ok(report)) => {
+                if report.metadata_source.is_some() {
+                    info!(
+                        "Recovered broker state: {} topic(s), {} partition(s), {} S3 object(s), {} WAL record(s) replayed, {} consumer group(s)",
+                        report.topics_restored,
+                        report.partitions_restored,
+                        report.s3_objects_recovered,
+                        report.wal_records_replayed,
+                        report.consumer_groups_restored
+                    );
+                }
+            }
+            Ok(Err(e)) => warn!("Startup recovery encountered an error (continuing): {}", e),
+            Err(e) => warn!("Startup recovery task join error (continuing): {}", e),
+        }
+    }
 
     let metrics = Arc::new(BrokerMetrics::new());
 
@@ -604,18 +644,20 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
             .max(1);
         let uploader_state = Arc::clone(&cluster_state);
         let uploader_metrics = Arc::clone(&metrics);
+        let wal_purge_enabled = active_wal_dir.is_some();
         info!(
-            "Spawning background S3Stream uploader (interval={}ms, batch_bytes={}, concurrency={})",
-            upload_interval_ms, batch_bytes, max_concurrency
+            "Spawning background S3Stream uploader (interval={}ms, batch_bytes={}, concurrency={}, wal_purge={})",
+            upload_interval_ms, batch_bytes, max_concurrency, wal_purge_enabled
         );
         tokio::spawn(async move {
             let sem = Arc::new(Semaphore::new(max_concurrency));
             let mut ticker = tokio::time::interval(Duration::from_millis(upload_interval_ms));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_purge = Instant::now();
             loop {
                 ticker.tick().await;
                 let partitions = uploader_state.all_partitions();
-                for part in partitions {
+                for part in &partitions {
                     let stream = Arc::clone(&part.stream);
                     if stream.next_offset() <= stream.uploaded_offset() {
                         continue;
@@ -645,10 +687,123 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
                         }
                     });
                 }
+
+                // Safely prune closed WAL segments once all contained records are durably in S3
+                if wal_purge_enabled
+                    && !partitions.is_empty()
+                    && last_purge.elapsed() >= Duration::from_secs(2)
+                {
+                    last_purge = Instant::now();
+                    let uploaded_offsets: std::collections::HashMap<u64, i64> = partitions
+                        .iter()
+                        .map(|p| (p.stream.stream_id(), p.stream.uploaded_offset()))
+                        .collect();
+                    let wal_for_purge = Arc::clone(uploader_state.wal());
+                    let purge_metrics = Arc::clone(&uploader_metrics);
+                    tokio::task::spawn_blocking(move || {
+                        match wal_for_purge.purge_uploaded_segments(&uploaded_offsets) {
+                            Ok(purged) if purged > 0 => {
+                                purge_metrics.record_wal_segments_purged(purged as u64);
+                                info!(
+                                    "Purged {} obsolete uploaded WAL segment(s) from disk",
+                                    purged
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(e) => warn!("Failed to purge uploaded WAL segments: {}", e),
+                        }
+                    });
+                }
+            }
+        });
+
+        // Background S3 Compactor: merges small S3 objects into target-sized compacted objects
+        let compact_interval_secs = std::env::var("OXIDEMQ_S3_COMPACT_INTERVAL_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(30)
+            .max(1);
+        let compact_target_bytes = std::env::var("OXIDEMQ_S3_COMPACT_TARGET_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(64 * 1024 * 1024);
+        let compactor = Arc::new(StreamCompactor::new(
+            Arc::clone(&storage),
+            compact_target_bytes,
+        ));
+        let compactor_state = Arc::clone(&cluster_state);
+        let compactor_metrics = Arc::clone(&metrics);
+        info!(
+            "Spawning background S3Stream compactor (interval={}s, target_bytes={})",
+            compact_interval_secs, compact_target_bytes
+        );
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(compact_interval_secs));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await; // skip immediate tick at t=0
+            loop {
+                ticker.tick().await;
+                let partitions = compactor_state.all_partitions();
+                for part in partitions {
+                    if part.stream.s3_object_count() < 2 {
+                        continue;
+                    }
+                    let comp = Arc::clone(&compactor);
+                    let stream = Arc::clone(&part.stream);
+                    let c_metrics = Arc::clone(&compactor_metrics);
+                    let _ =
+                        tokio::task::spawn_blocking(move || match comp.compact_stream(&stream) {
+                            Ok(Some(_)) => {
+                                c_metrics.record_s3_compaction();
+                            }
+                            Ok(None) => {}
+                            Err(e) => warn!(
+                                "S3Stream compaction failed for stream {}: {}",
+                                stream.stream_id(),
+                                e
+                            ),
+                        })
+                        .await;
+                }
             }
         });
     }
-    let coordinator = Arc::new(GroupCoordinator::new());
+
+    // Periodic metadata checkpointing (only writes when topology changes or groups exist)
+    if metadata_path.is_some() || s3_uploader_enabled {
+        let ckpt_cluster = Arc::clone(&cluster_state);
+        let ckpt_coord = Arc::clone(&coordinator);
+        let ckpt_path = metadata_path.clone();
+        let ckpt_s3 = if s3_uploader_enabled {
+            Some(Arc::clone(&storage))
+        } else {
+            None
+        };
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(5));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_version = ckpt_cluster.metadata_version();
+            loop {
+                ticker.tick().await;
+                let cur_version = ckpt_cluster.metadata_version();
+                let has_groups = !ckpt_coord.dump_group_snapshots().is_empty();
+                if cur_version == last_version && !has_groups {
+                    continue;
+                }
+                last_version = cur_version;
+                let snap = ClusterStateSnapshot::capture(&ckpt_cluster, &ckpt_coord);
+                let path = ckpt_path.clone();
+                let s3 = ckpt_s3.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(e) = snap.persist(path.as_deref(), s3.as_deref()) {
+                        warn!("Metadata checkpoint failed: {}", e);
+                    }
+                })
+                .await;
+            }
+        });
+    }
+
     let chaos = Arc::new(ChaosEngine::new());
     let schema_registry = Arc::new(SchemaRegistry::new());
 
@@ -826,8 +981,8 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
 
     // 3. Start Axum Admin & Web Console Server
     let admin_state = AppState {
-        cluster_state,
-        coordinator,
+        cluster_state: Arc::clone(&cluster_state),
+        coordinator: Arc::clone(&coordinator),
         chaos,
         start_time,
     };
@@ -848,9 +1003,27 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
                 error!("Admin server error: {}", e);
             }
         }
-        _ = tokio::signal::ctrl_c() => {
+        _ = wait_for_shutdown_signal() => {
             info!("Shutdown signal received. Shutting down gracefully...");
         }
+    }
+
+    // Final durable WAL flush & cluster metadata checkpoint on graceful shutdown
+    let _ = wal.flush();
+    if metadata_path.is_some() || s3_uploader_enabled {
+        let snap = ClusterStateSnapshot::capture(&cluster_state, &coordinator);
+        let final_path = metadata_path;
+        let final_s3 = if s3_uploader_enabled {
+            Some(storage)
+        } else {
+            None
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(e) = snap.persist(final_path.as_deref(), final_s3.as_deref()) {
+                warn!("Final metadata checkpoint failed on shutdown: {}", e);
+            }
+        })
+        .await;
     }
 
     if let Some(guard) = otlp_metrics_guard {
@@ -858,6 +1031,22 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
     }
 
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 async fn http_get(addr: &str, path: &str) -> Result<String, Box<dyn std::error::Error>> {
