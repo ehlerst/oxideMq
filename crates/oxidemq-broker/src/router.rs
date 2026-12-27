@@ -24,13 +24,96 @@ pub struct TopicRegistration {
     pub configs: HashMap<String, String>,
 }
 
+/// Maximum partition index stored in the O(1) dense `Vec` fast path.
+/// Matches `create_topic`'s 10,000-partition ceiling; out-of-range or negative
+/// partition IDs fall back to `sparse` to prevent unbounded allocations.
+const MAX_DENSE_PARTITIONS: usize = 10_000;
+
+/// Per-topic partition table with O(1) dense-index lookup for standard `0..N`
+/// partition IDs and a sparse fallback map for out-of-range IDs.
+#[derive(Default)]
+struct TopicPartitions {
+    dense: Vec<Option<Arc<Partition>>>,
+    sparse: HashMap<i32, Arc<Partition>>,
+    count: usize,
+}
+
+impl TopicPartitions {
+    #[inline]
+    #[optimize(speed)]
+    fn get(&self, partition: i32) -> Option<&Arc<Partition>> {
+        if let Ok(idx) = usize::try_from(partition) {
+            if idx < self.dense.len() {
+                return self.dense[idx].as_ref();
+            }
+            if idx < MAX_DENSE_PARTITIONS {
+                return None;
+            }
+        }
+        self.sparse.get(&partition)
+    }
+
+    fn insert(&mut self, partition: i32, part: Arc<Partition>) {
+        if let Ok(idx) = usize::try_from(partition) {
+            if idx < MAX_DENSE_PARTITIONS {
+                if idx >= self.dense.len() {
+                    self.dense.resize_with(idx + 1, || None);
+                }
+                if self.dense[idx].replace(part).is_none() {
+                    self.count += 1;
+                }
+                return;
+            }
+        }
+        if self.sparse.insert(partition, part).is_none() {
+            self.count += 1;
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    fn max_partition_plus_one(&self) -> i32 {
+        let dense_max = self
+            .dense
+            .iter()
+            .rposition(|slot| slot.is_some())
+            .map(|idx| idx as i32 + 1)
+            .unwrap_or(0);
+        let sparse_max = self
+            .sparse
+            .keys()
+            .map(|&p| p.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        dense_max.max(sparse_max)
+    }
+
+    fn iter_partitions(&self) -> impl Iterator<Item = (i32, &Arc<Partition>)> {
+        let dense_iter = self
+            .dense
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| slot.as_ref().map(|p| (idx as i32, p)));
+        let sparse_iter = self.sparse.iter().map(|(&idx, p)| (idx, p));
+        dense_iter.chain(sparse_iter)
+    }
+}
+
 /// Central broker cluster state tracking all active topics, partitions, and S3 streams.
 pub struct ClusterState {
     node_id: i32,
     host: RwLock<String>,
     port: AtomicI32,
     cluster_id: String,
-    partitions: Arc<RwLock<HashMap<TopicPartition, Arc<Partition>>>>,
+    partitions: RwLock<HashMap<String, TopicPartitions>>,
     topics: Arc<RwLock<HashMap<String, TopicRegistration>>>,
     wal: Arc<dyn WalEngine>,
     storage: Arc<dyn ObjectStorage>,
@@ -56,7 +139,7 @@ impl ClusterState {
             host: RwLock::new(host.into()),
             port: AtomicI32::new(port),
             cluster_id: cluster_id.into(),
-            partitions: Arc::new(RwLock::new(HashMap::new())),
+            partitions: RwLock::new(HashMap::new()),
             topics: Arc::new(RwLock::new(HashMap::new())),
             wal,
             storage,
@@ -67,18 +150,25 @@ impl ClusterState {
     }
 
     /// Retrieves an existing partition or automatically provisions one backed by a new S3Stream.
+    ///
+    /// Uses zero-allocation `(&str, i32)` lookup on the steady-state read fast path.
     #[inline]
     #[optimize(speed)]
-    pub fn get_or_create_partition(&self, tp: &TopicPartition) -> Arc<Partition> {
-        let read_guard = self.partitions.read();
-        if let Some(p) = read_guard.get(tp) {
-            return Arc::clone(p);
+    pub fn get_or_create_partition_by_name(&self, topic: &str, partition: i32) -> Arc<Partition> {
+        {
+            let read_guard = self.partitions.read();
+            if let Some(topic_parts) = read_guard.get(topic) {
+                if let Some(p) = topic_parts.get(partition) {
+                    return Arc::clone(p);
+                }
+            }
         }
-        drop(read_guard);
 
         let mut write_guard = self.partitions.write();
-        if let Some(p) = write_guard.get(tp) {
-            return Arc::clone(p);
+        if let Some(topic_parts) = write_guard.get(topic) {
+            if let Some(p) = topic_parts.get(partition) {
+                return Arc::clone(p);
+            }
         }
 
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::SeqCst);
@@ -91,15 +181,83 @@ impl ClusterState {
             Arc::clone(&self.block_cache),
         ));
 
-        let partition = Arc::new(Partition::new(tp.clone(), stream));
-        write_guard.insert(tp.clone(), Arc::clone(&partition));
-        partition
+        let tp = TopicPartition::new(topic, partition);
+        let part = Arc::new(Partition::new(tp, stream));
+        if let Some(topic_parts) = write_guard.get_mut(topic) {
+            topic_parts.insert(partition, Arc::clone(&part));
+        } else {
+            let mut topic_parts = TopicPartitions::default();
+            topic_parts.insert(partition, Arc::clone(&part));
+            write_guard.insert(topic.to_string(), topic_parts);
+        }
+        part
+    }
+
+    /// Resolves a batch of partitions for a single topic under **one** read-lock
+    /// acquisition and **one** topic hash lookup on the steady-state hot path,
+    /// falling back to auto-creation only for any missing partitions.
+    #[inline]
+    #[optimize(speed)]
+    pub fn resolve_topic_partitions_iter<I>(
+        &self,
+        topic: &str,
+        partition_ids: I,
+    ) -> Vec<Arc<Partition>>
+    where
+        I: ExactSizeIterator<Item = i32> + Clone,
+    {
+        let mut resolved = Vec::with_capacity(partition_ids.len());
+        let mut all_found = true;
+
+        {
+            let read_guard = self.partitions.read();
+            if let Some(topic_parts) = read_guard.get(topic) {
+                for pid in partition_ids.clone() {
+                    if let Some(p) = topic_parts.get(pid) {
+                        resolved.push(Arc::clone(p));
+                    } else {
+                        all_found = false;
+                        break;
+                    }
+                }
+            } else {
+                all_found = false;
+            }
+        }
+
+        if all_found {
+            return resolved;
+        }
+
+        let already = resolved.len();
+        for pid in partition_ids.skip(already) {
+            resolved.push(self.get_or_create_partition_by_name(topic, pid));
+        }
+        resolved
+    }
+
+    /// Retrieves an existing partition or automatically provisions one backed by a new S3Stream.
+    #[inline]
+    #[optimize(speed)]
+    pub fn get_or_create_partition(&self, tp: &TopicPartition) -> Arc<Partition> {
+        self.get_or_create_partition_by_name(&tp.topic, tp.partition)
+    }
+
+    /// Zero-allocation lookup of an existing partition by `(&str, i32)`.
+    #[inline]
+    #[optimize(speed)]
+    pub fn get_partition_by_name(&self, topic: &str, partition: i32) -> Option<Arc<Partition>> {
+        self.partitions
+            .read()
+            .get(topic)
+            .and_then(|tp| tp.get(partition))
+            .cloned()
     }
 
     #[inline]
     #[optimize(speed)]
     pub fn get_partition(&self, tp: &TopicPartition) -> Option<Arc<Partition>> {
-        self.partitions.read().get(tp).cloned()
+        self.get_partition_by_name(&tp.topic, tp.partition)
     }
 
     /// Dynamically provisions a new topic with the specified partition count, replication factor, and configs.
@@ -148,15 +306,14 @@ impl ClusterState {
                 return Err(KafkaErrorCode::TopicAlreadyExists);
             }
             let p_guard = self.partitions.read();
-            if p_guard.keys().any(|tp| tp.topic == name) {
+            if p_guard.get(name).is_some_and(|tp| !tp.is_empty()) {
                 return Err(KafkaErrorCode::TopicAlreadyExists);
             }
         }
 
         // 5. Pre-provision requested partitions
         for p in 0..parts {
-            let tp = TopicPartition::new(name, p);
-            let _ = self.get_or_create_partition(&tp);
+            let _ = self.get_or_create_partition_by_name(name, p);
         }
 
         // 6. Record topic registration
@@ -179,15 +336,9 @@ impl ClusterState {
         let mut partitions_guard = self.partitions.write();
 
         let existed_in_topics = topics_guard.remove(name).is_some();
-        let mut removed_partitions = false;
-        partitions_guard.retain(|tp, _| {
-            if tp.topic == name {
-                removed_partitions = true;
-                false
-            } else {
-                true
-            }
-        });
+        let removed_partitions = partitions_guard
+            .remove(name)
+            .is_some_and(|tp| !tp.is_empty());
 
         if !existed_in_topics && !removed_partitions {
             return Err(KafkaErrorCode::UnknownTopicOrPartition);
@@ -199,7 +350,11 @@ impl ClusterState {
     /// Checks if a topic currently exists in the cluster state.
     pub fn has_topic(&self, name: &str) -> bool {
         self.topics.read().contains_key(name)
-            || self.partitions.read().keys().any(|tp| tp.topic == name)
+            || self
+                .partitions
+                .read()
+                .get(name)
+                .is_some_and(|tp| !tp.is_empty())
     }
 
     /// Retrieves registered topic metadata if present.
@@ -213,8 +368,10 @@ impl ClusterState {
         for k in self.topics.read().keys() {
             set.insert(k.clone());
         }
-        for tp in self.partitions.read().keys() {
-            set.insert(tp.topic.clone());
+        for (topic, parts) in self.partitions.read().iter() {
+            if !parts.is_empty() {
+                set.insert(topic.clone());
+            }
         }
         set.into_iter().collect()
     }
@@ -237,10 +394,8 @@ impl ClusterState {
             } else {
                 self.partitions
                     .read()
-                    .keys()
-                    .filter(|tp| tp.topic == name)
-                    .map(|tp| tp.partition + 1)
-                    .max()
+                    .get(name)
+                    .map(|tp| tp.max_partition_plus_one())
                     .unwrap_or(0)
             }
         };
@@ -266,8 +421,7 @@ impl ClusterState {
 
         // Provision new partitions
         for p in current_count..new_count {
-            let tp = TopicPartition::new(name, p);
-            let _ = self.get_or_create_partition(&tp);
+            let _ = self.get_or_create_partition_by_name(name, p);
         }
 
         // Update TopicRegistration
@@ -349,9 +503,9 @@ impl ClusterState {
             let parts = self
                 .partitions
                 .read()
-                .keys()
-                .filter(|tp| tp.topic == name)
-                .count() as i32;
+                .get(name)
+                .map(|tp| tp.len() as i32)
+                .unwrap_or(0);
             topics_guard.insert(
                 name.to_string(),
                 TopicRegistration {
@@ -595,12 +749,20 @@ impl ClusterState {
     }
 
     pub fn partition_count(&self) -> usize {
-        self.partitions.read().len()
+        self.partitions.read().values().map(|tp| tp.len()).sum()
     }
 
     /// Returns a snapshot of all currently provisioned partitions.
     pub fn all_partitions(&self) -> Vec<Arc<Partition>> {
-        self.partitions.read().values().cloned().collect()
+        let guard = self.partitions.read();
+        let total: usize = guard.values().map(|tp| tp.len()).sum();
+        let mut out = Vec::with_capacity(total);
+        for tp in guard.values() {
+            for (_, p) in tp.iter_partitions() {
+                out.push(Arc::clone(p));
+            }
+        }
+        out
     }
 
     /// Returns a reference to the shared WAL engine backing all partitions.
@@ -617,15 +779,18 @@ impl ClusterState {
 
     pub fn dump_partition_snapshots(&self) -> Vec<crate::state::PartitionSnapshot> {
         let partitions = self.partitions.read();
-        let mut snapshots = Vec::with_capacity(partitions.len());
-        for (tp, part) in partitions.iter() {
-            snapshots.push(crate::state::PartitionSnapshot {
-                topic: tp.topic.clone(),
-                partition: tp.partition,
-                stream_id: part.stream.stream_id(),
-                high_watermark: part.high_watermark(),
-                log_start_offset: part.log_start_offset(),
-            });
+        let total: usize = partitions.values().map(|tp| tp.len()).sum();
+        let mut snapshots = Vec::with_capacity(total);
+        for (topic, topic_parts) in partitions.iter() {
+            for (partition_idx, part) in topic_parts.iter_partitions() {
+                snapshots.push(crate::state::PartitionSnapshot {
+                    topic: topic.clone(),
+                    partition: partition_idx,
+                    stream_id: part.stream.stream_id(),
+                    high_watermark: part.high_watermark(),
+                    log_start_offset: part.log_start_offset(),
+                });
+            }
         }
         snapshots
     }
@@ -651,16 +816,26 @@ impl ClusterState {
         let partitions = self.partitions.read();
         let mut topic_map: HashMap<String, Vec<i32>> = HashMap::new();
 
-        for tp in partitions.keys() {
-            let should_include = match requested_topics {
-                Some(req_t) => req_t.contains(&tp.topic),
-                None => true,
-            };
-            if should_include {
-                topic_map
-                    .entry(tp.topic.clone())
-                    .or_default()
-                    .push(tp.partition);
+        match requested_topics {
+            Some(req_t) => {
+                for t in req_t {
+                    if let Some(topic_parts) = partitions.get(t) {
+                        let indices: Vec<i32> =
+                            topic_parts.iter_partitions().map(|(idx, _)| idx).collect();
+                        if !indices.is_empty() {
+                            topic_map.insert(t.clone(), indices);
+                        }
+                    }
+                }
+            }
+            None => {
+                for (topic_name, topic_parts) in partitions.iter() {
+                    let indices: Vec<i32> =
+                        topic_parts.iter_partitions().map(|(idx, _)| idx).collect();
+                    if !indices.is_empty() {
+                        topic_map.insert(topic_name.clone(), indices);
+                    }
+                }
             }
         }
         drop(partitions);
@@ -670,8 +845,7 @@ impl ClusterState {
             for t in req_t {
                 if !topic_map.contains_key(t) {
                     if allow_auto_create {
-                        let tp = TopicPartition::new(t, 0);
-                        let _ = self.get_or_create_partition(&tp);
+                        let _ = self.get_or_create_partition_by_name(t, 0);
                         topic_map.insert(t.clone(), vec![0]);
                     } else {
                         not_found_topics.push(t.clone());
@@ -876,5 +1050,66 @@ mod tests {
         // 6. Second delete should fail with UnknownTopicOrPartition
         let del_res2 = state.delete_topic("orders");
         assert_eq!(del_res2, Err(KafkaErrorCode::UnknownTopicOrPartition));
+    }
+
+    #[test]
+    fn test_zero_alloc_dense_sparse_and_batch_partition_resolution() {
+        let wal = Arc::new(MemoryWal::new());
+        let storage = Arc::new(MemoryObjectStorage::new());
+        let log_cache = Arc::new(LogCache::new(1024 * 1024));
+        let block_cache = Arc::new(BlockCache::new(1024 * 1024));
+
+        let state = ClusterState::new(
+            1,
+            "127.0.0.1",
+            9092,
+            "test-cluster",
+            wal,
+            storage,
+            log_cache,
+            block_cache,
+        );
+
+        state
+            .create_topic("events", 16, 1, HashMap::new())
+            .expect("create_topic should succeed");
+        assert_eq!(state.partition_count(), 16);
+
+        // Hot-path single-lock batch resolution preserves exact order
+        let order = [15, 0, 7, 3, 12];
+        let resolved = state.resolve_topic_partitions_iter("events", order.iter().copied());
+        assert_eq!(resolved.len(), order.len());
+        for (part, expected_pid) in resolved.iter().zip(order.iter()) {
+            assert_eq!(part.topic_partition.topic, "events");
+            assert_eq!(part.topic_partition.partition, *expected_pid);
+            let direct = state
+                .get_partition_by_name("events", *expected_pid)
+                .expect("partition must exist");
+            assert_eq!(part.stream.stream_id(), direct.stream.stream_id());
+        }
+
+        // Cold-path mixed existing + missing partitions auto-creates in exact order
+        let mixed = [0, 1, 20, 21];
+        let mixed_parts = state.resolve_topic_partitions_iter("events", mixed.iter().copied());
+        assert_eq!(mixed_parts.len(), 4);
+        assert_eq!(mixed_parts[2].topic_partition.partition, 20);
+        assert_eq!(mixed_parts[3].topic_partition.partition, 21);
+        assert_eq!(state.partition_count(), 18);
+
+        // Sparse/out-of-range partition IDs fall back cleanly without huge Vec allocation
+        let sparse_hi = state.get_or_create_partition_by_name("events", 15_000);
+        let sparse_neg = state.get_or_create_partition_by_name("events", -1);
+        assert_eq!(sparse_hi.topic_partition.partition, 15_000);
+        assert_eq!(sparse_neg.topic_partition.partition, -1);
+        assert_eq!(state.partition_count(), 20);
+        assert_eq!(state.all_partitions().len(), 20);
+        assert!(state.get_partition_by_name("events", 15_000).is_some());
+        assert!(state.get_partition_by_name("events", -1).is_some());
+
+        // Delete removes both dense and sparse partitions
+        assert_eq!(state.delete_topic("events"), Ok(()));
+        assert_eq!(state.partition_count(), 0);
+        assert!(state.get_partition_by_name("events", 0).is_none());
+        assert!(state.get_partition_by_name("events", 15_000).is_none());
     }
 }
