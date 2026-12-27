@@ -26,9 +26,12 @@ fn patch_record_batches(records: Bytes, base_offset: i64) -> (Bytes, i64) {
     if records.len() < 21 || records[16] != 2 {
         return (records, 1);
     }
-    let mut buf = records
-        .try_into_mut()
-        .unwrap_or_else(|r| BytesMut::from(r.as_ref()));
+    // Guard against retaining a tiny slice that pins a much larger socket frame buffer in LogCache.
+    let mut buf = match records.try_into_mut() {
+        Ok(bm) if bm.capacity() <= bm.len().saturating_mul(2).saturating_add(4096) => bm,
+        Ok(bm) => BytesMut::from(bm.as_ref()),
+        Err(r) => BytesMut::from(r.as_ref()),
+    };
     let mut cursor = 0;
     let mut current_offset = base_offset;
 

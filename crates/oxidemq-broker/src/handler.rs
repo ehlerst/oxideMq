@@ -1955,9 +1955,14 @@ impl BrokerEngine {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
+        const INITIAL_READ_BUF_CAP: usize = 64 * 1024;
+        const MAX_RETAINED_READ_BUF_CAP: usize = 2 * 1024 * 1024;
+        const INITIAL_WRITE_BUF_CAP: usize = 8 * 1024;
+        const MAX_RETAINED_WRITE_BUF_CAP: usize = 256 * 1024;
+
         let mut session = ConnectionAuthState::Unauthenticated;
-        let mut read_buf = BytesMut::with_capacity(4096);
-        let mut write_buf = BytesMut::with_capacity(4096);
+        let mut read_buf = BytesMut::with_capacity(INITIAL_READ_BUF_CAP);
+        let mut write_buf = BytesMut::with_capacity(INITIAL_WRITE_BUF_CAP);
         loop {
             while read_buf.len() < 4 {
                 let n = stream.read_buf(&mut read_buf).await?;
@@ -1997,6 +2002,7 @@ impl BrokerEngine {
             }
 
             let frame = read_buf.split_to(frame_len).freeze();
+
             write_buf.clear();
             if let Err(e) = self.handle_connection_frame_into(&mut session, frame, &mut write_buf) {
                 error!("Error handling Kafka frame: {:?}", e);
@@ -2004,6 +2010,14 @@ impl BrokerEngine {
             }
             stream.write_all(&write_buf).await?;
             stream.flush().await?;
+
+            // Drop oversized one-off slabs once drained so idle connections never hoard megabytes.
+            if read_buf.is_empty() && read_buf.capacity() > MAX_RETAINED_READ_BUF_CAP {
+                read_buf = BytesMut::with_capacity(INITIAL_READ_BUF_CAP);
+            }
+            if write_buf.capacity() > MAX_RETAINED_WRITE_BUF_CAP {
+                write_buf = BytesMut::with_capacity(INITIAL_WRITE_BUF_CAP);
+            }
 
             if matches!(session, ConnectionAuthState::Failed) {
                 debug!("Closing connection following SASL authentication failure");
@@ -3784,5 +3798,102 @@ mod tests {
         );
         assert_eq!(dr_resp3.topics[0].partitions[0].low_watermark, 5);
         assert_eq!(p0.log_start_offset(), 5);
+    }
+
+    #[tokio::test]
+    async fn test_process_connection_pipelined_and_large_frame_detach() {
+        let engine = Arc::new(create_test_engine());
+        let (mut client, server) = tokio::io::duplex(256 * 1024);
+
+        let engine_task = Arc::clone(&engine);
+        let server_handle =
+            tokio::spawn(async move { engine_task.process_connection(server).await });
+
+        let make_produce_frame = |corr_id: i32, payload_len: usize| -> BytesMut {
+            let hdr = RequestHeader {
+                api_key: ApiKey::Produce,
+                api_version: 3,
+                correlation_id: corr_id,
+                client_id: Some("framing-test".into()),
+            };
+            let req = ProduceRequest {
+                acks: 1,
+                timeout_ms: 1000,
+                topic_data: vec![TopicProduceData {
+                    topic: "framing-topic".into(),
+                    partitions: vec![PartitionProduceData {
+                        partition: 0,
+                        records: Bytes::from(vec![b'x'; payload_len]),
+                    }],
+                }],
+            };
+            let mut body = BytesMut::with_capacity(payload_len + 128);
+            hdr.encode(&mut body);
+            req.encode(&mut body, 3);
+            let mut framed = BytesMut::with_capacity(4 + body.len());
+            framed.put_i32(body.len() as i32);
+            framed.extend_from_slice(&body);
+            framed
+        };
+
+        // 1. Send 3 pipelined small frames in a single write (exercises `split_to` slab reuse)
+        let mut burst = BytesMut::new();
+        burst.extend_from_slice(&make_produce_frame(101, 256));
+        burst.extend_from_slice(&make_produce_frame(102, 512));
+        burst.extend_from_slice(&make_produce_frame(103, 1024));
+        client.write_all(&burst).await.unwrap();
+
+        for expected_corr in [101, 102, 103] {
+            let mut len_buf = [0u8; 4];
+            client.read_exact(&mut len_buf).await.unwrap();
+            let resp_len = i32::from_be_bytes(len_buf) as usize;
+            let mut resp_buf = vec![0u8; resp_len];
+            client.read_exact(&mut resp_buf).await.unwrap();
+            let mut resp_bytes = Bytes::from(resp_buf);
+            let rh = ResponseHeader::decode(&mut resp_bytes).unwrap();
+            assert_eq!(rh.correlation_id, expected_corr);
+            let pr = ProduceResponse::decode(&mut resp_bytes, 3).unwrap();
+            assert_eq!(
+                pr.responses[0].partitions[0].error_code,
+                KafkaErrorCode::None
+            );
+        }
+
+        // 2. Send a large (>64 KiB) exact-boundary frame (exercises `std::mem::take` detach)
+        let large_frame = make_produce_frame(201, 96 * 1024);
+        client.write_all(&large_frame).await.unwrap();
+        let mut len_buf = [0u8; 4];
+        client.read_exact(&mut len_buf).await.unwrap();
+        let resp_len = i32::from_be_bytes(len_buf) as usize;
+        let mut resp_buf = vec![0u8; resp_len];
+        client.read_exact(&mut resp_buf).await.unwrap();
+        let mut resp_bytes = Bytes::from(resp_buf);
+        let rh = ResponseHeader::decode(&mut resp_bytes).unwrap();
+        assert_eq!(rh.correlation_id, 201);
+        let pr = ProduceResponse::decode(&mut resp_bytes, 3).unwrap();
+        assert_eq!(
+            pr.responses[0].partitions[0].error_code,
+            KafkaErrorCode::None
+        );
+
+        // 3. Follow immediately with a small frame (exercises fresh 64 KiB refill after detach)
+        let trailing = make_produce_frame(301, 128);
+        client.write_all(&trailing).await.unwrap();
+        client.read_exact(&mut len_buf).await.unwrap();
+        let resp_len = i32::from_be_bytes(len_buf) as usize;
+        let mut resp_buf = vec![0u8; resp_len];
+        client.read_exact(&mut resp_buf).await.unwrap();
+        let mut resp_bytes = Bytes::from(resp_buf);
+        let rh = ResponseHeader::decode(&mut resp_bytes).unwrap();
+        assert_eq!(rh.correlation_id, 301);
+        let pr = ProduceResponse::decode(&mut resp_bytes, 3).unwrap();
+        assert_eq!(
+            pr.responses[0].partitions[0].error_code,
+            KafkaErrorCode::None
+        );
+
+        // Clean EOF shutdown
+        drop(client);
+        server_handle.await.unwrap().unwrap();
     }
 }
