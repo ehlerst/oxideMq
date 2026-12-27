@@ -53,6 +53,7 @@ pub enum KafkaErrorCode {
     SaslAuthenticationFailed = 58,
     NonEmptyGroup = 68,
     GroupIdNotFound = 69,
+    MemberIdRequired = 79,
     InvalidRecord = 87,
     UnknownServer = -1,
 }
@@ -114,6 +115,7 @@ impl KafkaErrorCode {
             58 => Self::SaslAuthenticationFailed,
             68 => Self::NonEmptyGroup,
             69 => Self::GroupIdNotFound,
+            79 => Self::MemberIdRequired,
             87 => Self::InvalidRecord,
             _ => Self::UnknownServer,
         }
@@ -177,6 +179,7 @@ mod tests {
             (KafkaErrorCode::SaslAuthenticationFailed, 58),
             (KafkaErrorCode::NonEmptyGroup, 68),
             (KafkaErrorCode::GroupIdNotFound, 69),
+            (KafkaErrorCode::MemberIdRequired, 79),
             (KafkaErrorCode::InvalidRecord, 87),
             (KafkaErrorCode::UnknownServer, -1),
         ];
