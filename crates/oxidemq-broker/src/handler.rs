@@ -1,6 +1,7 @@
 use crate::acl::AclAuthorizer;
 use crate::chaos::{ChaosEngine, FaultTarget};
 use crate::coordinator::GroupCoordinator;
+use crate::metrics::BrokerMetrics;
 use crate::router::ClusterState;
 use crate::sasl::{ConnectionAuthState, SaslAuthenticator, SaslMechanism, ScramServerSession};
 use crate::schema_registry::SchemaRegistry;
@@ -50,6 +51,7 @@ pub struct BrokerEngine {
     authenticator: Arc<SaslAuthenticator>,
     authorizer: Arc<AclAuthorizer>,
     chaos: Arc<ChaosEngine>,
+    metrics: Arc<BrokerMetrics>,
     enable_schema_validation: bool,
 }
 
@@ -63,8 +65,14 @@ impl BrokerEngine {
             authenticator: Arc::new(SaslAuthenticator::default()),
             authorizer: Arc::new(AclAuthorizer::default()),
             chaos: Arc::new(ChaosEngine::new()),
+            metrics: Arc::new(BrokerMetrics::new()),
             enable_schema_validation: false,
         }
+    }
+
+    pub fn with_metrics(mut self, metrics: Arc<BrokerMetrics>) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     pub fn with_chaos(mut self, chaos: Arc<ChaosEngine>) -> Self {
@@ -129,6 +137,10 @@ impl BrokerEngine {
         &self.chaos
     }
 
+    pub fn metrics(&self) -> &Arc<BrokerMetrics> {
+        &self.metrics
+    }
+
     /// Dispatches and processes an individual Kafka request given its header and body payload.
     /// Returns the serialized ResponseHeader + ResponsePayload (unframed).
     #[optimize(speed)]
@@ -160,6 +172,7 @@ impl BrokerEngine {
         body: &mut Bytes,
         out: &mut BytesMut,
     ) -> Result<()> {
+        self.metrics.record_request();
         let resp_header = ResponseHeader::new(header.correlation_id);
         resp_header.encode(out);
 
@@ -410,6 +423,9 @@ impl BrokerEngine {
                 let fault = self.chaos.check_fault(FaultTarget::Produce);
                 let total_partitions: usize =
                     req.topic_data.iter().map(|t| t.partitions.len()).sum();
+                let mut prod_batches: u64 = 0;
+                let mut prod_bytes: u64 = 0;
+                let mut prod_errors: u64 = 0;
 
                 if total_partitions <= 1 {
                     for t in req.topic_data {
@@ -423,6 +439,7 @@ impl BrokerEngine {
                         let mut part_responses = Vec::with_capacity(t.partitions.len());
                         for p in t.partitions {
                             if !is_authorized {
+                                prod_errors += 1;
                                 part_responses.push(PartitionProduceResponse {
                                     partition: p.partition,
                                     error_code: KafkaErrorCode::TopicAuthorizationFailed,
@@ -432,6 +449,7 @@ impl BrokerEngine {
                                 });
                                 continue;
                             }
+                            let record_len = p.records.len() as u64;
                             let partition = self
                                 .cluster_state
                                 .get_or_create_partition_by_name(&t.topic, p.partition);
@@ -441,21 +459,27 @@ impl BrokerEngine {
                                     "Chaos fault injected on Produce for {}-{}: {}",
                                     t.topic, p.partition, e
                                 );
+                                prod_errors += 1;
                                 (KafkaErrorCode::UnknownServer, -1, -1, 0)
                             } else if !self.enable_schema_validation && !p.has_compressed_records()
                             {
                                 match partition.append_records(p.records) {
-                                    Ok((b_off, a_time)) => (
-                                        KafkaErrorCode::None,
-                                        b_off,
-                                        a_time,
-                                        partition.log_start_offset(),
-                                    ),
+                                    Ok((b_off, a_time)) => {
+                                        prod_batches += 1;
+                                        prod_bytes += record_len;
+                                        (
+                                            KafkaErrorCode::None,
+                                            b_off,
+                                            a_time,
+                                            partition.log_start_offset(),
+                                        )
+                                    }
                                     Err(e) => {
                                         error!(
                                             "Failed to append records to {}-{}: {}",
                                             t.topic, p.partition, e
                                         );
+                                        prod_errors += 1;
                                         (KafkaErrorCode::UnknownServer, -1, -1, 0)
                                     }
                                 }
@@ -467,6 +491,7 @@ impl BrokerEngine {
                                             "Corrupted compressed record batch produced to {}-{}: {}",
                                             t.topic, p.partition, e
                                         );
+                                        prod_errors += 1;
                                         (KafkaErrorCode::CorruptMessage, -1, -1, 0)
                                     }
                                     Ok(decompressed) => {
@@ -478,20 +503,26 @@ impl BrokerEngine {
                                                 "Schema validation failed for record produced to {}-{}",
                                                 t.topic, p.partition
                                             );
+                                            prod_errors += 1;
                                             (KafkaErrorCode::InvalidRecord, -1, -1, 0)
                                         } else {
                                             match partition.append_records(p.records) {
-                                                Ok((b_off, a_time)) => (
-                                                    KafkaErrorCode::None,
-                                                    b_off,
-                                                    a_time,
-                                                    partition.log_start_offset(),
-                                                ),
+                                                Ok((b_off, a_time)) => {
+                                                    prod_batches += 1;
+                                                    prod_bytes += record_len;
+                                                    (
+                                                        KafkaErrorCode::None,
+                                                        b_off,
+                                                        a_time,
+                                                        partition.log_start_offset(),
+                                                    )
+                                                }
                                                 Err(e) => {
                                                     error!(
                                                         "Failed to append records to {}-{}: {}",
                                                         t.topic, p.partition, e
                                                     );
+                                                    prod_errors += 1;
                                                     (KafkaErrorCode::UnknownServer, -1, -1, 0)
                                                 }
                                             }
@@ -537,6 +568,7 @@ impl BrokerEngine {
                         );
                         let mut part_responses = Vec::with_capacity(t.partitions.len());
                         if !is_authorized {
+                            prod_errors += t.partitions.len() as u64;
                             for p in t.partitions {
                                 part_responses.push(PartitionProduceResponse {
                                     partition: p.partition,
@@ -567,6 +599,7 @@ impl BrokerEngine {
                                     "Chaos fault injected on Produce for {}-{}: {}",
                                     t.topic, p.partition, e
                                 );
+                                prod_errors += 1;
                                 part_responses.push(PartitionProduceResponse {
                                     partition: p.partition,
                                     error_code: KafkaErrorCode::UnknownServer,
@@ -584,6 +617,7 @@ impl BrokerEngine {
                                             "Corrupted compressed record batch produced to {}-{}: {}",
                                             t.topic, p.partition, e
                                         );
+                                        prod_errors += 1;
                                         part_responses.push(PartitionProduceResponse {
                                             partition: p.partition,
                                             error_code: KafkaErrorCode::CorruptMessage,
@@ -602,6 +636,7 @@ impl BrokerEngine {
                                                 "Schema validation failed for record produced to {}-{}",
                                                 t.topic, p.partition
                                             );
+                                            prod_errors += 1;
                                             part_responses.push(PartitionProduceResponse {
                                                 partition: p.partition,
                                                 error_code: KafkaErrorCode::InvalidRecord,
@@ -639,12 +674,15 @@ impl BrokerEngine {
                     if !wal_entries.is_empty() {
                         match self.cluster_state.wal().append_batch(wal_entries) {
                             Ok(_) => {
+                                prod_batches += staged_caches.len() as u64;
                                 for (_, _, partition, base_off, patched) in staged_caches {
+                                    prod_bytes += patched.len() as u64;
                                     partition.stream.cache_record(base_off, patched);
                                 }
                             }
                             Err(e) => {
                                 error!("Failed batched WAL append on Produce: {}", e);
+                                prod_errors += staged_caches.len() as u64;
                                 for (topic_idx, part_idx, _, _, _) in staged_caches {
                                     let pr = &mut topic_responses[topic_idx].partitions[part_idx];
                                     pr.error_code = KafkaErrorCode::UnknownServer;
@@ -657,6 +695,9 @@ impl BrokerEngine {
                     }
                 }
 
+                self.metrics
+                    .record_produce(prod_batches, prod_bytes, prod_errors);
+
                 let resp = ProduceResponse {
                     responses: topic_responses,
                     throttle_time_ms: 0,
@@ -667,6 +708,8 @@ impl BrokerEngine {
                 let req = FetchRequest::decode(body, header.api_version)?;
                 let mut topic_responses = Vec::with_capacity(req.topics.len());
                 let fault = self.chaos.check_fault(FaultTarget::Fetch);
+                let mut fetch_bytes: u64 = 0;
+                let mut fetch_errors: u64 = 0;
 
                 for t in req.topics {
                     let is_topic_authorized = self.authorizer.authorize(
@@ -679,6 +722,7 @@ impl BrokerEngine {
                     let mut part_responses = Vec::with_capacity(t.partitions.len());
                     for p in t.partitions {
                         if !is_topic_authorized {
+                            fetch_errors += 1;
                             part_responses.push(FetchPartitionResponse {
                                 partition_index: p.partition,
                                 error_code: KafkaErrorCode::TopicAuthorizationFailed,
@@ -698,6 +742,7 @@ impl BrokerEngine {
                                 "Chaos fault injected on Fetch for {}-{}: {}",
                                 t.topic, p.partition, e
                             );
+                            fetch_errors += 1;
                             (KafkaErrorCode::UnknownServer, Bytes::new())
                         } else {
                             match partition
@@ -747,11 +792,13 @@ impl BrokerEngine {
                                         "Failed to fetch records from {}-{}: {}",
                                         t.topic, p.partition, e
                                     );
+                                    fetch_errors += 1;
                                     (KafkaErrorCode::UnknownServer, Bytes::new())
                                 }
                             }
                         };
 
+                        fetch_bytes += records_bytes.len() as u64;
                         let hw = partition.high_watermark();
                         let lso = partition.last_stable_offset();
                         let mut resp_part = FetchPartitionResponse {
@@ -780,10 +827,12 @@ impl BrokerEngine {
                     });
                 }
 
+                self.metrics.record_fetch(fetch_bytes, fetch_errors);
+
                 let resp = FetchResponse {
-                    throttle_time_ms: 0,
-                    error_code: KafkaErrorCode::None,
                     responses: topic_responses,
+                    error_code: KafkaErrorCode::None,
+                    throttle_time_ms: 0,
                 };
                 resp.encode(out, header.api_version);
             }
@@ -1960,6 +2009,7 @@ impl BrokerEngine {
         const INITIAL_WRITE_BUF_CAP: usize = 8 * 1024;
         const MAX_RETAINED_WRITE_BUF_CAP: usize = 256 * 1024;
 
+        let _conn_guard = self.metrics.track_connection();
         let mut session = ConnectionAuthState::Unauthenticated;
         let mut read_buf = BytesMut::with_capacity(INITIAL_READ_BUF_CAP);
         let mut write_buf = BytesMut::with_capacity(INITIAL_WRITE_BUF_CAP);

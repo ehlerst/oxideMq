@@ -15,6 +15,7 @@
 //!   directly to stdout (rate-limited) rather than routed back through
 //!   `tracing`, preventing feedback loops.
 
+use oxidemq_broker::{BrokerMetrics, ClusterState};
 use serde::Serialize;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,6 +33,7 @@ use tracing_subscriber::Layer;
 const DEFAULT_CHANNEL_CAPACITY: usize = 4096;
 const MAX_BATCH_SIZE: usize = 64;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(500);
+const DEFAULT_METRICS_INTERVAL: Duration = Duration::from_secs(10);
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_RESPONSE_BYTES: usize = 512;
@@ -54,6 +56,20 @@ impl OtlpEndpoint {
     /// - `http://loki:3100/otlp` or `http://loki:3100/otlp/` -> `/otlp/v1/logs`
     /// - Explicit paths (e.g. `/v1/logs`, `/otlp/v1/logs`) are preserved as-is.
     pub fn parse(raw: &str) -> Result<Self, String> {
+        Self::parse_for_signal(raw, "/v1/logs")
+    }
+
+    /// Parse an HTTP OTLP endpoint URL and normalize its metrics ingestion path.
+    ///
+    /// Path normalization rules:
+    /// - `http://host:4318` or `http://host:4318/` -> `/v1/metrics`
+    /// - `http://host:4318/otlp` or `http://host:4318/otlp/` -> `/otlp/v1/metrics`
+    /// - Explicit paths (e.g. `/v1/metrics`) are preserved as-is.
+    pub fn parse_metrics(raw: &str) -> Result<Self, String> {
+        Self::parse_for_signal(raw, "/v1/metrics")
+    }
+
+    fn parse_for_signal(raw: &str, default_signal_path: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err("OTLP endpoint URL is empty".to_string());
@@ -91,7 +107,7 @@ impl OtlpEndpoint {
         }
 
         let (host, port, host_header) = parse_authority(authority, trimmed)?;
-        let path = normalize_logs_path(raw_path);
+        let path = normalize_signal_path(raw_path, default_signal_path);
         let display_url = format!("http://{}{}", host_header, path);
 
         Ok(Self {
@@ -152,7 +168,7 @@ fn parse_authority(authority: &str, raw: &str) -> Result<(String, u16, String), 
     }
 }
 
-fn normalize_logs_path(raw_path: &str) -> String {
+fn normalize_signal_path(raw_path: &str, default_signal_path: &str) -> String {
     // Strip query/fragment if present; keep clean path.
     let path_only = raw_path
         .split(['?', '#'])
@@ -161,9 +177,9 @@ fn normalize_logs_path(raw_path: &str) -> String {
         .trim_end_matches('/');
 
     if path_only.is_empty() {
-        "/v1/logs".to_string()
+        default_signal_path.to_string()
     } else if path_only.ends_with("/otlp") {
-        format!("{}/v1/logs", path_only)
+        format!("{}{}", path_only, default_signal_path)
     } else {
         path_only.to_string()
     }
@@ -756,6 +772,544 @@ fn parse_http_status_code(status_line: &str) -> Option<u16> {
     parts.next()?.parse::<u16>().ok()
 }
 
+/// Resolves an optional OTLP metrics endpoint from CLI/env precedence:
+/// 1. Explicit `--otlp-metrics-endpoint` / `OXIDEMQ_OTLP_METRICS_ENDPOINT`
+/// 2. `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`
+///
+/// Intentionally does not auto-inherit `OXIDEMQ_OTLP_ENDPOINT` (logs) so
+/// logs-only backends (e.g. Loki `/otlp/v1/logs`) and metrics-only collectors
+/// can be configured independently without spurious HTTP 404s.
+pub fn resolve_otlp_metrics_endpoint(cli_endpoint: Option<String>) -> Option<String> {
+    cli_endpoint
+        .or_else(|| std::env::var("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Configuration for optional OTLP/HTTP JSON metrics export.
+#[derive(Debug, Clone)]
+pub struct OtlpMetricsConfig {
+    pub endpoint: OtlpEndpoint,
+    pub service_name: String,
+    pub service_version: String,
+    pub export_interval: Duration,
+    pub io_timeout: Duration,
+}
+
+impl OtlpMetricsConfig {
+    pub fn from_endpoint(
+        raw_endpoint: &str,
+        service_name: impl Into<String>,
+        interval_secs: u64,
+    ) -> Result<Self, String> {
+        let endpoint = OtlpEndpoint::parse_metrics(raw_endpoint)?;
+        Ok(Self {
+            endpoint,
+            service_name: service_name.into(),
+            service_version: env!("CARGO_PKG_VERSION").to_string(),
+            export_interval: Duration::from_secs(interval_secs.max(1)),
+            io_timeout: HTTP_IO_TIMEOUT,
+        })
+    }
+
+    pub fn with_default_interval(
+        raw_endpoint: &str,
+        service_name: impl Into<String>,
+    ) -> Result<Self, String> {
+        let mut cfg = Self::from_endpoint(raw_endpoint, service_name, 10)?;
+        cfg.export_interval = DEFAULT_METRICS_INTERVAL;
+        Ok(cfg)
+    }
+}
+
+/// Lifecycle guard for the background OTLP metrics exporter task.
+pub struct OtlpMetricsGuard {
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl OtlpMetricsGuard {
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportMetricsServiceRequest {
+    resource_metrics: Vec<ResourceMetrics>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResourceMetrics {
+    resource: OtlpResource,
+    scope_metrics: Vec<ScopeMetrics>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScopeMetrics {
+    scope: OtlpScope,
+    metrics: Vec<OtlpMetric>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OtlpMetric {
+    name: &'static str,
+    description: &'static str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    unit: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gauge: Option<OtlpGauge>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sum: Option<OtlpSum>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OtlpGauge {
+    data_points: Vec<OtlpNumberDataPoint>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OtlpSum {
+    data_points: Vec<OtlpNumberDataPoint>,
+    /// 2 = AGGREGATION_TEMPORALITY_CUMULATIVE
+    aggregation_temporality: u8,
+    is_monotonic: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OtlpNumberDataPoint {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_time_unix_nano: Option<String>,
+    time_unix_nano: String,
+    as_int: String,
+}
+
+impl OtlpMetric {
+    fn gauge_i64(
+        name: &'static str,
+        description: &'static str,
+        unit: &'static str,
+        time_unix_nano: &str,
+        value: i64,
+    ) -> Self {
+        Self {
+            name,
+            description,
+            unit,
+            gauge: Some(OtlpGauge {
+                data_points: vec![OtlpNumberDataPoint {
+                    start_time_unix_nano: None,
+                    time_unix_nano: time_unix_nano.to_string(),
+                    as_int: value.to_string(),
+                }],
+            }),
+            sum: None,
+        }
+    }
+
+    fn counter_u64(
+        name: &'static str,
+        description: &'static str,
+        unit: &'static str,
+        start_time_unix_nano: &str,
+        time_unix_nano: &str,
+        value: u64,
+    ) -> Self {
+        Self {
+            name,
+            description,
+            unit,
+            gauge: None,
+            sum: Some(OtlpSum {
+                data_points: vec![OtlpNumberDataPoint {
+                    start_time_unix_nano: Some(start_time_unix_nano.to_string()),
+                    time_unix_nano: time_unix_nano.to_string(),
+                    as_int: value.to_string(),
+                }],
+                aggregation_temporality: 2,
+                is_monotonic: true,
+            }),
+        }
+    }
+}
+
+fn read_process_rss_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+fn encode_otlp_metrics_payload(
+    config: &OtlpMetricsConfig,
+    cluster_state: &ClusterState,
+    metrics: &BrokerMetrics,
+    start_time_unix_nano: &str,
+    start_instant: Instant,
+) -> Result<String, serde_json::Error> {
+    let now_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+        .to_string();
+
+    let snap = metrics.snapshot();
+    let log_cache = cluster_state.log_cache();
+    let uptime_secs = start_instant.elapsed().as_secs() as i64;
+    let topic_count = cluster_state.topic_count() as i64;
+    let partition_count = cluster_state.partition_count() as i64;
+
+    let mut metric_list = Vec::with_capacity(22);
+    // Gauges
+    metric_list.push(OtlpMetric::gauge_i64(
+        "oxidemq.broker.up",
+        "Whether the oxideMq broker process is running (1 = up)",
+        "",
+        &now_nanos,
+        1,
+    ));
+    metric_list.push(OtlpMetric::gauge_i64(
+        "oxidemq.broker.uptime",
+        "Broker process uptime in seconds",
+        "s",
+        &now_nanos,
+        uptime_secs,
+    ));
+    metric_list.push(OtlpMetric::gauge_i64(
+        "oxidemq.connections.active",
+        "Currently active Kafka client TCP/TLS connections",
+        "",
+        &now_nanos,
+        snap.connections_active,
+    ));
+    metric_list.push(OtlpMetric::gauge_i64(
+        "oxidemq.broker.topics",
+        "Active Kafka topics on this broker",
+        "",
+        &now_nanos,
+        topic_count,
+    ));
+    metric_list.push(OtlpMetric::gauge_i64(
+        "oxidemq.broker.partitions",
+        "Provisioned Kafka partitions on this broker",
+        "",
+        &now_nanos,
+        partition_count,
+    ));
+    metric_list.push(OtlpMetric::gauge_i64(
+        "oxidemq.cache.log_bytes",
+        "Current Tier 1 LogCache occupancy in bytes",
+        "By",
+        &now_nanos,
+        log_cache.current_size_bytes() as i64,
+    ));
+    metric_list.push(OtlpMetric::gauge_i64(
+        "oxidemq.cache.log_capacity",
+        "Configured Tier 1 LogCache capacity in bytes",
+        "By",
+        &now_nanos,
+        log_cache.max_size_bytes() as i64,
+    ));
+    if let Some(rss_bytes) = read_process_rss_bytes() {
+        metric_list.push(OtlpMetric::gauge_i64(
+            "oxidemq.process.resident_memory",
+            "Broker process resident set size (VmRSS) in bytes",
+            "By",
+            &now_nanos,
+            rss_bytes as i64,
+        ));
+    }
+
+    // Cumulative monotonic counters
+    metric_list.push(OtlpMetric::counter_u64(
+        "oxidemq.requests",
+        "Total Kafka wire protocol requests processed",
+        "",
+        start_time_unix_nano,
+        &now_nanos,
+        snap.requests_total,
+    ));
+    metric_list.push(OtlpMetric::counter_u64(
+        "oxidemq.produce.requests",
+        "Total Kafka Produce requests processed",
+        "",
+        start_time_unix_nano,
+        &now_nanos,
+        snap.produce_requests_total,
+    ));
+    metric_list.push(OtlpMetric::counter_u64(
+        "oxidemq.produce.batches",
+        "Total partition record batches successfully appended",
+        "",
+        start_time_unix_nano,
+        &now_nanos,
+        snap.produce_batches_total,
+    ));
+    metric_list.push(OtlpMetric::counter_u64(
+        "oxidemq.produce.bytes",
+        "Total Produce record batch bytes appended",
+        "By",
+        start_time_unix_nano,
+        &now_nanos,
+        snap.produce_bytes_total,
+    ));
+    metric_list.push(OtlpMetric::counter_u64(
+        "oxidemq.produce.errors",
+        "Total Produce partition errors",
+        "",
+        start_time_unix_nano,
+        &now_nanos,
+        snap.produce_errors_total,
+    ));
+    metric_list.push(OtlpMetric::counter_u64(
+        "oxidemq.fetch.requests",
+        "Total Kafka Fetch requests processed",
+        "",
+        start_time_unix_nano,
+        &now_nanos,
+        snap.fetch_requests_total,
+    ));
+    metric_list.push(OtlpMetric::counter_u64(
+        "oxidemq.fetch.bytes",
+        "Total Fetch record batch bytes served",
+        "By",
+        start_time_unix_nano,
+        &now_nanos,
+        snap.fetch_bytes_total,
+    ));
+    metric_list.push(OtlpMetric::counter_u64(
+        "oxidemq.fetch.errors",
+        "Total Fetch partition errors",
+        "",
+        start_time_unix_nano,
+        &now_nanos,
+        snap.fetch_errors_total,
+    ));
+    metric_list.push(OtlpMetric::counter_u64(
+        "oxidemq.connections.accepted",
+        "Total Kafka client connections accepted",
+        "",
+        start_time_unix_nano,
+        &now_nanos,
+        snap.connections_total,
+    ));
+    metric_list.push(OtlpMetric::counter_u64(
+        "oxidemq.s3.uploads",
+        "Total S3Stream objects uploaded to object storage",
+        "",
+        start_time_unix_nano,
+        &now_nanos,
+        snap.s3_uploads_total,
+    ));
+    metric_list.push(OtlpMetric::counter_u64(
+        "oxidemq.s3.upload_bytes",
+        "Total bytes uploaded to S3 object storage",
+        "By",
+        start_time_unix_nano,
+        &now_nanos,
+        snap.s3_upload_bytes_total,
+    ));
+    metric_list.push(OtlpMetric::counter_u64(
+        "oxidemq.s3.upload_errors",
+        "Total S3Stream upload errors",
+        "",
+        start_time_unix_nano,
+        &now_nanos,
+        snap.s3_upload_errors_total,
+    ));
+    metric_list.push(OtlpMetric::counter_u64(
+        "oxidemq.cache.log_hits",
+        "Total Tier 1 LogCache read hits",
+        "",
+        start_time_unix_nano,
+        &now_nanos,
+        log_cache.hit_count(),
+    ));
+    metric_list.push(OtlpMetric::counter_u64(
+        "oxidemq.cache.log_misses",
+        "Total Tier 1 LogCache read misses",
+        "",
+        start_time_unix_nano,
+        &now_nanos,
+        log_cache.miss_count(),
+    ));
+
+    let payload = ExportMetricsServiceRequest {
+        resource_metrics: vec![ResourceMetrics {
+            resource: OtlpResource {
+                attributes: vec![
+                    OtlpKeyValue::string("service.name", &config.service_name),
+                    OtlpKeyValue::string("service.version", &config.service_version),
+                ],
+            },
+            scope_metrics: vec![ScopeMetrics {
+                scope: OtlpScope {
+                    name: "oxidemq".to_string(),
+                    version: config.service_version.clone(),
+                },
+                metrics: metric_list,
+            }],
+        }],
+    };
+    serde_json::to_string(&payload)
+}
+
+/// Spawns a fail-open periodic OTLP/HTTP JSON metrics exporter task.
+///
+/// Never blocks startup or fails if the metrics collector is unreachable;
+/// delivery errors are printed rate-limited directly to stdout.
+pub fn spawn_otlp_metrics_exporter(
+    config: OtlpMetricsConfig,
+    cluster_state: Arc<ClusterState>,
+    metrics: Arc<BrokerMetrics>,
+    start_instant: Instant,
+) -> OtlpMetricsGuard {
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let handle = tokio::spawn(run_metrics_exporter_loop(
+        config,
+        cluster_state,
+        metrics,
+        start_instant,
+        shutdown_rx,
+    ));
+    OtlpMetricsGuard {
+        shutdown_tx: Some(shutdown_tx),
+        handle: Some(handle),
+    }
+}
+
+async fn run_metrics_exporter_loop(
+    config: OtlpMetricsConfig,
+    cluster_state: Arc<ClusterState>,
+    metrics: Arc<BrokerMetrics>,
+    start_instant: Instant,
+    mut shutdown_rx: oneshot::Receiver<()>,
+) {
+    let start_time_unix_nano = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+        .to_string();
+
+    let mut ticker = tokio::time::interval(config.export_interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut failing = false;
+    let mut last_error_log: Option<Instant> = None;
+    let mut suppressed_failures: u64 = 0;
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown_rx => {
+                export_metrics_once(
+                    &config,
+                    &cluster_state,
+                    &metrics,
+                    &start_time_unix_nano,
+                    start_instant,
+                    &mut failing,
+                    &mut last_error_log,
+                    &mut suppressed_failures,
+                ).await;
+                break;
+            }
+            _ = ticker.tick() => {
+                export_metrics_once(
+                    &config,
+                    &cluster_state,
+                    &metrics,
+                    &start_time_unix_nano,
+                    start_instant,
+                    &mut failing,
+                    &mut last_error_log,
+                    &mut suppressed_failures,
+                ).await;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn export_metrics_once(
+    config: &OtlpMetricsConfig,
+    cluster_state: &ClusterState,
+    metrics: &BrokerMetrics,
+    start_time_unix_nano: &str,
+    start_instant: Instant,
+    failing: &mut bool,
+    last_error_log: &mut Option<Instant>,
+    suppressed_failures: &mut u64,
+) {
+    let body = match encode_otlp_metrics_payload(
+        config,
+        cluster_state,
+        metrics,
+        start_time_unix_nano,
+        start_instant,
+    ) {
+        Ok(json) => json,
+        Err(e) => {
+            println!("[oxidemq][otlp-metrics] failed to serialize metrics: {}", e);
+            return;
+        }
+    };
+
+    match send_http_json(&config.endpoint, &body, config.io_timeout).await {
+        Ok(()) => {
+            if *failing {
+                println!(
+                    "[oxidemq][otlp-metrics] OTLP metrics export recovered for {} (previously suppressed {} failed export(s))",
+                    config.endpoint.display_url, *suppressed_failures
+                );
+                *failing = false;
+                *last_error_log = None;
+                *suppressed_failures = 0;
+            }
+        }
+        Err(err) => {
+            let now = Instant::now();
+            let should_print = match *last_error_log {
+                None => true,
+                Some(prev) => now.duration_since(prev) >= ERROR_LOG_INTERVAL,
+            };
+            if should_print {
+                if *suppressed_failures > 0 {
+                    println!(
+                        "[oxidemq][otlp-metrics] failed to export metrics to {}: {} (suppressed {} prior failure(s); broker unaffected)",
+                        config.endpoint.display_url, err, *suppressed_failures
+                    );
+                } else {
+                    println!(
+                        "[oxidemq][otlp-metrics] failed to export metrics to {}: {} (broker unaffected)",
+                        config.endpoint.display_url, err
+                    );
+                }
+                *last_error_log = Some(now);
+                *suppressed_failures = 0;
+            } else {
+                *suppressed_failures += 1;
+            }
+            *failing = true;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -914,5 +1468,139 @@ mod tests {
             .unwrap_err();
         assert!(err404.contains("HTTP 404"), "unexpected error: {}", err404);
         server.await.unwrap();
+    }
+
+    #[test]
+    fn test_metrics_endpoint_parse_and_normalization() {
+        let ep1 = OtlpEndpoint::parse_metrics("http://collector:4318").unwrap();
+        assert_eq!(ep1.path, "/v1/metrics");
+        assert_eq!(ep1.display_url, "http://collector:4318/v1/metrics");
+
+        let ep2 = OtlpEndpoint::parse_metrics("http://collector:4318/otlp/").unwrap();
+        assert_eq!(ep2.path, "/otlp/v1/metrics");
+
+        let ep3 = OtlpEndpoint::parse_metrics("http://collector:4318/v1/metrics").unwrap();
+        assert_eq!(ep3.path, "/v1/metrics");
+
+        assert!(OtlpEndpoint::parse_metrics("invalid-url").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_otlp_metrics_exporter_delivers_valid_json_payload() {
+        use oxidemq_s3stream::block_cache::BlockCache;
+        use oxidemq_s3stream::client::MemoryObjectStorage;
+        use oxidemq_s3stream::log_cache::LogCache;
+        use oxidemq_wal::memory::MemoryWal;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (req_tx, mut req_rx) = mpsc::channel::<String>(4);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let mut content_len: Option<usize> = None;
+            let mut header_end: Option<usize> = None;
+            loop {
+                let n = socket.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse::<usize>().ok();
+                                }
+                            }
+                        }
+                    }
+                }
+                if let (Some(hend), Some(clen)) = (header_end, content_len) {
+                    if raw.len() >= hend + clen {
+                        break;
+                    }
+                }
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 21\r\n\r\n{\"partialSuccess\":{}}")
+                .await
+                .unwrap();
+            let _ = req_tx.send(String::from_utf8_lossy(&raw).to_string()).await;
+        });
+
+        let wal = Arc::new(MemoryWal::new());
+        let storage = Arc::new(MemoryObjectStorage::new());
+        let log_cache = Arc::new(LogCache::new(1024 * 1024));
+        let block_cache = Arc::new(BlockCache::new(1024 * 1024));
+        let cluster_state = Arc::new(ClusterState::new(
+            1,
+            "127.0.0.1",
+            9092,
+            "metrics-test-cluster",
+            wal,
+            storage,
+            log_cache,
+            block_cache,
+        ));
+        cluster_state
+            .create_topic("orders", 4, 1, std::collections::HashMap::new())
+            .unwrap();
+
+        let metrics = Arc::new(BrokerMetrics::new());
+        metrics.record_request();
+        metrics.record_produce(4, 8192, 0);
+        metrics.record_s3_upload(8192);
+
+        let mut cfg = OtlpMetricsConfig::from_endpoint(
+            &format!("http://{}", addr),
+            "oxidemq-metrics-test",
+            1,
+        )
+        .unwrap();
+        cfg.export_interval = Duration::from_millis(50);
+
+        let guard = spawn_otlp_metrics_exporter(cfg, cluster_state, metrics, Instant::now());
+
+        let raw_http = tokio::time::timeout(Duration::from_secs(2), req_rx.recv())
+            .await
+            .expect("timed out waiting for OTLP metrics HTTP request")
+            .expect("channel closed without metrics request");
+
+        assert!(raw_http.starts_with("POST /v1/metrics HTTP/1.1\r\n"));
+        let (_, body) = raw_http.split_once("\r\n\r\n").unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+        let res_attrs = &parsed["resourceMetrics"][0]["resource"]["attributes"];
+        assert_eq!(res_attrs[0]["value"]["stringValue"], "oxidemq-metrics-test");
+
+        let metric_arr = parsed["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
+            .as_array()
+            .unwrap();
+        let find_metric = |name: &str| {
+            metric_arr
+                .iter()
+                .find(|m| m["name"] == name)
+                .unwrap_or_else(|| panic!("missing metric {}", name))
+        };
+        assert_eq!(
+            find_metric("oxidemq.broker.partitions")["gauge"]["dataPoints"][0]["asInt"],
+            "4"
+        );
+        assert_eq!(
+            find_metric("oxidemq.produce.bytes")["sum"]["dataPoints"][0]["asInt"],
+            "8192"
+        );
+        assert_eq!(
+            find_metric("oxidemq.s3.uploads")["sum"]["dataPoints"][0]["asInt"],
+            "1"
+        );
+
+        server.await.unwrap();
+        guard.shutdown().await;
     }
 }
