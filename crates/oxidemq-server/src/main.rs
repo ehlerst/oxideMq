@@ -11,6 +11,9 @@ use oxidemq_s3stream::block_cache::BlockCache;
 use oxidemq_s3stream::client::{MemoryObjectStorage, ObjectStorage, S3ClientStorage};
 use oxidemq_s3stream::log_cache::LogCache;
 use oxidemq_server::admin::{create_admin_router, AppState};
+use oxidemq_server::otlp::{
+    resolve_otlp_endpoint, spawn_otlp_exporter, OtlpConfig, OtlpExporterGuard,
+};
 use oxidemq_server::schema_registry_http::{
     create_schema_registry_router, create_schema_registry_routes,
 };
@@ -26,6 +29,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tracing::{error, info, warn};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -96,6 +102,14 @@ struct Cli {
 
     #[arg(long, default_value = "0.0.0.0")]
     host: String,
+
+    /// Optional OTLP/HTTP JSON logs endpoint (e.g. http://collector:4318 or http://loki:3100/otlp)
+    #[arg(long, env = "OXIDEMQ_OTLP_ENDPOINT")]
+    otlp_endpoint: Option<String>,
+
+    /// Service name reported in OTLP resource attributes (`service.name`)
+    #[arg(long, default_value = "oxidemq", env = "OXIDEMQ_OTLP_SERVICE_NAME")]
+    otlp_service_name: String,
 }
 
 #[derive(Subcommand, Debug)]
@@ -144,6 +158,12 @@ enum Commands {
         allow_everyone_if_no_acl_found: bool,
         #[arg(long, default_value = "0.0.0.0")]
         host: String,
+        /// Optional OTLP/HTTP JSON logs endpoint (e.g. http://collector:4318 or http://loki:3100/otlp)
+        #[arg(long, env = "OXIDEMQ_OTLP_ENDPOINT")]
+        otlp_endpoint: Option<String>,
+        /// Service name reported in OTLP resource attributes (`service.name`)
+        #[arg(long, default_value = "oxidemq", env = "OXIDEMQ_OTLP_SERVICE_NAME")]
+        otlp_service_name: String,
     },
 
     /// Inspect broker status and health
@@ -171,9 +191,80 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt::init();
     let cli = Cli::parse();
-    run_cli_command(cli).await
+    let (enable_otlp, otlp_endpoint, otlp_service_name) = match &cli.command {
+        Some(Commands::Start {
+            otlp_endpoint,
+            otlp_service_name,
+            ..
+        }) => (
+            true,
+            otlp_endpoint.clone().or_else(|| cli.otlp_endpoint.clone()),
+            otlp_service_name.clone(),
+        ),
+        None => (
+            true,
+            cli.otlp_endpoint.clone(),
+            cli.otlp_service_name.clone(),
+        ),
+        Some(_) => (false, None, cli.otlp_service_name.clone()),
+    };
+
+    let (otlp_guard, otlp_active_url) =
+        init_tracing(enable_otlp, otlp_endpoint, &otlp_service_name);
+    if let Some(url) = otlp_active_url {
+        info!(
+            "OTLP/HTTP JSON log export enabled -> {} (service.name={})",
+            url, otlp_service_name
+        );
+    }
+
+    let result = run_cli_command(cli).await;
+    if let Some(guard) = otlp_guard {
+        guard.shutdown().await;
+    }
+    result
+}
+
+fn init_tracing(
+    enable_otlp: bool,
+    cli_otlp_endpoint: Option<String>,
+    otlp_service_name: &str,
+) -> (Option<OtlpExporterGuard>, Option<String>) {
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let stdout_layer = tracing_subscriber::fmt::layer();
+
+    let resolved = if enable_otlp {
+        resolve_otlp_endpoint(cli_otlp_endpoint)
+    } else {
+        None
+    };
+
+    let (otlp_layer, guard, active_url) = match resolved {
+        Some(raw) => match OtlpConfig::from_endpoint(&raw, otlp_service_name) {
+            Ok(cfg) => {
+                let url = cfg.endpoint.display_url.clone();
+                let (layer, guard) = spawn_otlp_exporter(cfg);
+                (Some(layer), Some(guard), Some(url))
+            }
+            Err(err) => {
+                println!(
+                    "[oxidemq][otlp] {}; continuing with stdout logging only",
+                    err
+                );
+                (None, None, None)
+            }
+        },
+        None => (None, None, None),
+    };
+
+    tracing_subscriber::registry()
+        .with(env_filter)
+        .with(stdout_layer)
+        .with(otlp_layer)
+        .init();
+
+    (guard, active_url)
 }
 
 struct ServerOptions {
@@ -282,6 +373,8 @@ async fn run_cli_command(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             super_users,
             allow_everyone_if_no_acl_found,
             host,
+            otlp_endpoint: _,
+            otlp_service_name: _,
         }) => {
             let opts = ServerOptions {
                 host,
@@ -762,6 +855,10 @@ mod tests {
             "true",
             "--host",
             "127.0.0.1",
+            "--otlp-endpoint",
+            "http://127.0.0.1:3100/otlp",
+            "--otlp-service-name",
+            "oxidemq-bench",
         ])
         .unwrap();
         match cli_start.command {
@@ -774,6 +871,8 @@ mod tests {
                 enable_schema_registry,
                 enable_schema_validation,
                 host,
+                otlp_endpoint,
+                otlp_service_name,
                 ..
             }) => {
                 assert_eq!(kafka_port, 9095);
@@ -784,6 +883,8 @@ mod tests {
                 assert!(!enable_schema_registry);
                 assert!(enable_schema_validation);
                 assert_eq!(host, "127.0.0.1");
+                assert_eq!(otlp_endpoint.as_deref(), Some("http://127.0.0.1:3100/otlp"));
+                assert_eq!(otlp_service_name, "oxidemq-bench");
             }
             _ => panic!("Expected Start command"),
         }
@@ -900,6 +1001,8 @@ mod tests {
             super_users: "User:admin".into(),
             allow_everyone_if_no_acl_found: false,
             host: "127.0.0.1".into(),
+            otlp_endpoint: None,
+            otlp_service_name: "oxidemq".into(),
         };
         assert!(run_cli_command(cli_status).await.is_ok());
 
@@ -924,6 +1027,8 @@ mod tests {
             super_users: "User:admin".into(),
             allow_everyone_if_no_acl_found: false,
             host: "127.0.0.1".into(),
+            otlp_endpoint: None,
+            otlp_service_name: "oxidemq".into(),
         };
         assert!(run_cli_command(cli_dump).await.is_ok());
 
@@ -952,6 +1057,8 @@ mod tests {
                 super_users: "User:admin".into(),
                 allow_everyone_if_no_acl_found: false,
                 host: "127.0.0.1".into(),
+                otlp_endpoint: None,
+                otlp_service_name: "oxidemq".into(),
             };
             assert!(run_cli_command(cli_chaos).await.is_ok());
         }
