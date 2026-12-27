@@ -25,21 +25,41 @@ use oxidemq_protocol::messages::{
     DescribeConfigsResult, DescribeGroupsRequest, DescribeGroupsResponse, EndTxnRequest,
     EndTxnResponse, FetchPartitionResponse, FetchRequest, FetchResponse, FetchTopicResponse,
     FindCoordinatorRequest, FindCoordinatorResponse, HeartbeatRequest, HeartbeatResponse,
-    InitProducerIdRequest, InitProducerIdResponse, LeaderAndIsrRequest, LeaderAndIsrResponse,
-    LeaveGroupRequest, LeaveGroupResponse, ListGroupsRequest, ListGroupsResponse,
-    ListOffsetsPartitionResponse, ListOffsetsRequest, ListOffsetsResponse,
-    ListOffsetsTopicResponse, MetadataRequest, OffsetCommitPartitionResponse, OffsetCommitRequest,
-    OffsetCommitResponse, OffsetCommitTopicResponse, OffsetFetchPartitionResponse,
-    OffsetFetchRequest, OffsetFetchResponse, OffsetFetchTopicResponse, PartitionProduceResponse,
-    ProduceRequest, ProduceResponse, SaslAuthenticateRequest, SaslAuthenticateResponse,
-    SaslHandshakeRequest, SaslHandshakeResponse, StopReplicaRequest, StopReplicaResponse,
-    TopicProduceResponse, UpdateMetadataRequest, UpdateMetadataResponse,
+    InitProducerIdRequest, InitProducerIdResponse, JoinGroupRequest, JoinGroupResponse,
+    LeaderAndIsrRequest, LeaderAndIsrResponse, LeaveGroupMemberResponse, LeaveGroupRequest,
+    LeaveGroupResponse, ListGroupsRequest, ListGroupsResponse, ListOffsetsPartitionResponse,
+    ListOffsetsRequest, ListOffsetsResponse, ListOffsetsTopicResponse, MetadataRequest,
+    OffsetCommitPartitionResponse, OffsetCommitRequest, OffsetCommitResponse,
+    OffsetCommitTopicResponse, OffsetFetchPartitionResponse, OffsetFetchRequest,
+    OffsetFetchResponse, OffsetFetchTopicResponse, PartitionProduceResponse, ProduceRequest,
+    ProduceResponse, SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest,
+    SaslHandshakeResponse, StopReplicaRequest, StopReplicaResponse, SyncGroupRequest,
+    SyncGroupResponse, TopicProduceResponse, UpdateMetadataRequest, UpdateMetadataResponse,
 };
 use oxidemq_protocol::{AclOperation, AclResourceType, ApiKey, KafkaErrorCode};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::{debug, error, trace};
+
+fn configured_fetch_compression() -> Option<CompressionCodec> {
+    static CODEC: OnceLock<Option<CompressionCodec>> = OnceLock::new();
+    *CODEC.get_or_init(|| {
+        let comp_str = std::env::var("OXIDEMQ_FETCH_COMPRESSION").ok()?;
+        let codec = match comp_str.to_lowercase().as_str() {
+            "gzip" => CompressionCodec::Gzip,
+            "snappy" => CompressionCodec::Snappy,
+            "lz4" => CompressionCodec::Lz4,
+            "zstd" => CompressionCodec::Zstd,
+            _ => CompressionCodec::None,
+        };
+        if codec == CompressionCodec::None {
+            None
+        } else {
+            Some(codec)
+        }
+    })
+}
 
 /// Central broker request execution engine.
 #[derive(Clone)]
@@ -749,9 +769,21 @@ impl BrokerEngine {
                                 .read_records(p.fetch_offset, p.partition_max_bytes as usize)
                             {
                                 Ok(batches) => {
-                                    let mut b = BytesMut::new();
-                                    let aborted = partition.aborted_transactions();
-                                    let lso = partition.last_stable_offset();
+                                    let aborted = if req.isolation_level == 1 {
+                                        partition.aborted_transactions()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let lso = if req.isolation_level == 1 {
+                                        partition.last_stable_offset()
+                                    } else {
+                                        i64::MAX
+                                    };
+
+                                    let mut single: Option<Bytes> = None;
+                                    let mut multi: Option<BytesMut> = None;
+                                    let total_hint: usize =
+                                        batches.iter().map(|(_, b)| b.len()).sum();
 
                                     for (off, batch_bytes) in batches {
                                         if batch_bytes.len() >= 61 && batch_bytes[16] == 2 {
@@ -783,9 +815,25 @@ impl BrokerEngine {
                                                 }
                                             }
                                         }
-                                        b.extend_from_slice(&batch_bytes);
+                                        if let Some(ref mut buf) = multi {
+                                            buf.extend_from_slice(&batch_bytes);
+                                        } else if let Some(first) = single.take() {
+                                            let mut buf = BytesMut::with_capacity(
+                                                total_hint.max(first.len() + batch_bytes.len()),
+                                            );
+                                            buf.extend_from_slice(&first);
+                                            buf.extend_from_slice(&batch_bytes);
+                                            multi = Some(buf);
+                                        } else {
+                                            single = Some(batch_bytes);
+                                        }
                                     }
-                                    (KafkaErrorCode::None, b.freeze())
+                                    let out_bytes = match (multi, single) {
+                                        (Some(buf), _) => buf.freeze(),
+                                        (None, Some(b)) => b,
+                                        (None, None) => Bytes::new(),
+                                    };
+                                    (KafkaErrorCode::None, out_bytes)
                                 }
                                 Err(e) => {
                                     error!(
@@ -808,14 +856,7 @@ impl BrokerEngine {
                             last_stable_offset: lso,
                             records: records_bytes,
                         };
-                        if let Ok(comp_str) = std::env::var("OXIDEMQ_FETCH_COMPRESSION") {
-                            let codec = match comp_str.to_lowercase().as_str() {
-                                "gzip" => CompressionCodec::Gzip,
-                                "snappy" => CompressionCodec::Snappy,
-                                "lz4" => CompressionCodec::Lz4,
-                                "zstd" => CompressionCodec::Zstd,
-                                _ => CompressionCodec::None,
-                            };
+                        if let Some(codec) = configured_fetch_compression() {
                             let _ = resp_part.compress_with(codec);
                         }
                         part_responses.push(resp_part);
@@ -1020,6 +1061,22 @@ impl BrokerEngine {
                                 partitions: part_responses,
                             });
                         }
+                    } else {
+                        for (topic, parts) in self.coordinator.fetch_all_offsets(&req.group_id) {
+                            let part_responses = parts
+                                .into_iter()
+                                .map(|(partition, offset)| OffsetFetchPartitionResponse {
+                                    partition,
+                                    offset,
+                                    metadata: None,
+                                    error_code: KafkaErrorCode::None,
+                                })
+                                .collect();
+                            topic_responses.push(OffsetFetchTopicResponse {
+                                topic,
+                                partitions: part_responses,
+                            });
+                        }
                     }
 
                     let resp = OffsetFetchResponse {
@@ -1029,6 +1086,56 @@ impl BrokerEngine {
                     };
                     resp.encode(out, header.api_version);
                 }
+            }
+            ApiKey::JoinGroup => {
+                let req = JoinGroupRequest::decode(body, header.api_version)?;
+                let is_authorized = self.authorizer.authorize(
+                    principal,
+                    client_host,
+                    AclResourceType::Group,
+                    &req.group_id,
+                    AclOperation::Read,
+                );
+                let resp = if !is_authorized {
+                    JoinGroupResponse {
+                        throttle_time_ms: 0,
+                        error_code: KafkaErrorCode::GroupAuthorizationFailed,
+                        generation_id: -1,
+                        protocol_name: String::new(),
+                        leader: String::new(),
+                        member_id: req.member_id,
+                        members: Vec::new(),
+                    }
+                } else {
+                    let client_id = header.client_id.as_deref().unwrap_or("");
+                    self.coordinator.join_group_sync(
+                        &req,
+                        header.api_version,
+                        client_id,
+                        client_host,
+                    )
+                };
+                resp.encode(out, header.api_version);
+            }
+            ApiKey::SyncGroup => {
+                let req = SyncGroupRequest::decode(body, header.api_version)?;
+                let is_authorized = self.authorizer.authorize(
+                    principal,
+                    client_host,
+                    AclResourceType::Group,
+                    &req.group_id,
+                    AclOperation::Read,
+                );
+                let resp = if !is_authorized {
+                    SyncGroupResponse {
+                        throttle_time_ms: 0,
+                        error_code: KafkaErrorCode::GroupAuthorizationFailed,
+                        assignment: Bytes::new(),
+                    }
+                } else {
+                    self.coordinator.sync_group_sync(&req)
+                };
+                resp.encode(out, header.api_version);
             }
             ApiKey::Heartbeat => {
                 let req = HeartbeatRequest::decode(body, header.api_version)?;
@@ -1063,15 +1170,39 @@ impl BrokerEngine {
                     &req.group_id,
                     AclOperation::Read,
                 );
-                let err = if !is_authorized {
-                    KafkaErrorCode::GroupAuthorizationFailed
+                let resp = if !is_authorized {
+                    let members = req
+                        .members
+                        .into_iter()
+                        .map(|m| LeaveGroupMemberResponse {
+                            member_id: m.member_id,
+                            group_instance_id: m.group_instance_id,
+                            error_code: KafkaErrorCode::GroupAuthorizationFailed,
+                        })
+                        .collect();
+                    LeaveGroupResponse {
+                        throttle_time_ms: 0,
+                        error_code: KafkaErrorCode::GroupAuthorizationFailed,
+                        members,
+                    }
+                } else if header.api_version >= 3 {
+                    let (error_code, members) = self
+                        .coordinator
+                        .handle_leave_group_members(&req.group_id, &req.members);
+                    LeaveGroupResponse {
+                        throttle_time_ms: 0,
+                        error_code,
+                        members,
+                    }
                 } else {
-                    self.coordinator
-                        .handle_leave_group(&req.group_id, &req.member_id)
-                };
-                let resp = LeaveGroupResponse {
-                    throttle_time_ms: 0,
-                    error_code: err,
+                    let err = self
+                        .coordinator
+                        .handle_leave_group(&req.group_id, &req.member_id);
+                    LeaveGroupResponse {
+                        throttle_time_ms: 0,
+                        error_code: err,
+                        members: Vec::new(),
+                    }
                 };
                 resp.encode(out, header.api_version);
             }
@@ -1941,12 +2072,6 @@ impl BrokerEngine {
                 };
                 resp.encode(out, header.api_version);
             }
-            _ => {
-                return Err(OxideMqError::Protocol(format!(
-                    "Unsupported Kafka API Key {:?}",
-                    header.api_key
-                )));
-            }
         }
 
         Ok(())
@@ -1992,6 +2117,95 @@ impl BrokerEngine {
         let start = out.len();
         out.put_i32(0);
         self.handle_connection_request_into(session, &header, &mut frame, out)?;
+        let payload_len = (out.len() - start - 4) as i32;
+        out[start..start + 4].copy_from_slice(&payload_len.to_be_bytes());
+        Ok(())
+    }
+
+    /// Async dispatch for JoinGroup (11) and SyncGroup (14) over live TCP connections so
+    /// multi-member consumer groups can synchronize rebalances without blocking Tokio workers.
+    async fn handle_group_coord_frame_async(
+        &self,
+        session: &mut ConnectionAuthState,
+        mut frame: Bytes,
+        out: &mut BytesMut,
+    ) -> Result<()> {
+        let header = RequestHeader::decode(&mut frame)?;
+        trace!(
+            "Received async Kafka group request api_key={:?} version={} corr_id={}",
+            header.api_key,
+            header.api_version,
+            header.correlation_id
+        );
+
+        let start = out.len();
+        out.put_i32(0);
+
+        self.metrics.record_request();
+        let resp_header = ResponseHeader::new(header.correlation_id);
+        resp_header.encode(out);
+
+        if self.authenticator.is_sasl_required() && !session.is_authenticated() {
+            return Err(OxideMqError::Protocol(format!(
+                "Rejected unauthenticated request {:?}: SASL authentication required on this broker",
+                header.api_key
+            )));
+        }
+
+        let principal = session.principal().unwrap_or("ANONYMOUS");
+        let client_host = "*";
+
+        match header.api_key {
+            ApiKey::JoinGroup => {
+                let req = JoinGroupRequest::decode(&mut frame, header.api_version)?;
+                let is_authorized = self.authorizer.authorize(
+                    principal,
+                    client_host,
+                    AclResourceType::Group,
+                    &req.group_id,
+                    AclOperation::Read,
+                );
+                let resp = if !is_authorized {
+                    JoinGroupResponse {
+                        throttle_time_ms: 0,
+                        error_code: KafkaErrorCode::GroupAuthorizationFailed,
+                        generation_id: -1,
+                        protocol_name: String::new(),
+                        leader: String::new(),
+                        member_id: req.member_id,
+                        members: Vec::new(),
+                    }
+                } else {
+                    let client_id = header.client_id.as_deref().unwrap_or("");
+                    self.coordinator
+                        .join_group_async(&req, header.api_version, client_id, client_host)
+                        .await
+                };
+                resp.encode(out, header.api_version);
+            }
+            ApiKey::SyncGroup => {
+                let req = SyncGroupRequest::decode(&mut frame, header.api_version)?;
+                let is_authorized = self.authorizer.authorize(
+                    principal,
+                    client_host,
+                    AclResourceType::Group,
+                    &req.group_id,
+                    AclOperation::Read,
+                );
+                let resp = if !is_authorized {
+                    SyncGroupResponse {
+                        throttle_time_ms: 0,
+                        error_code: KafkaErrorCode::GroupAuthorizationFailed,
+                        assignment: Bytes::new(),
+                    }
+                } else {
+                    self.coordinator.sync_group_async(&req).await
+                };
+                resp.encode(out, header.api_version);
+            }
+            _ => unreachable!("handle_group_coord_frame_async called for non-group API key"),
+        }
+
         let payload_len = (out.len() - start - 4) as i32;
         out[start..start + 4].copy_from_slice(&payload_len.to_be_bytes());
         Ok(())
@@ -2054,7 +2268,15 @@ impl BrokerEngine {
             let frame = read_buf.split_to(frame_len).freeze();
 
             write_buf.clear();
-            if let Err(e) = self.handle_connection_frame_into(&mut session, frame, &mut write_buf) {
+            let is_async_group_coord =
+                frame.len() >= 2 && matches!(i16::from_be_bytes([frame[0], frame[1]]), 11 | 14);
+            let res = if is_async_group_coord {
+                self.handle_group_coord_frame_async(&mut session, frame, &mut write_buf)
+                    .await
+            } else {
+                self.handle_connection_frame_into(&mut session, frame, &mut write_buf)
+            };
+            if let Err(e) = res {
                 error!("Error handling Kafka frame: {:?}", e);
                 return Err(e);
             }
@@ -2363,6 +2585,7 @@ mod tests {
             group_id: "test-group".into(),
             generation_id: 1,
             member_id: "m-1".into(),
+            group_instance_id: None,
         };
         let mut b = BytesMut::new();
         hb_req.encode(&mut b, 1);
@@ -2374,6 +2597,7 @@ mod tests {
         let lg_req = LeaveGroupRequest {
             group_id: "test-group".into(),
             member_id: "m-1".into(),
+            members: Vec::new(),
         };
         let mut b = BytesMut::new();
         lg_req.encode(&mut b, 1);
@@ -3588,6 +3812,7 @@ mod tests {
         let leave_req = LeaveGroupRequest {
             group_id: "billing-workers".into(),
             member_id: member_id.clone(),
+            members: Vec::new(),
         };
         let leave_hdr = RequestHeader::new(ApiKey::LeaveGroup, 1, 604, Some("client"));
         let mut leave_buf = BytesMut::new();
@@ -3945,5 +4170,227 @@ mod tests {
         // Clean EOF shutdown
         drop(client);
         server_handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_consumer_group_join_sync_rebalance_over_duplex_connections() {
+        use oxidemq_protocol::messages::{
+            JoinGroupRequestProtocol, LeaveGroupMember, SyncGroupRequestAssignment,
+        };
+
+        let engine = Arc::new(create_test_engine());
+
+        async fn send_frame<S: AsyncRead + AsyncWrite + Unpin>(
+            stream: &mut S,
+            header: &RequestHeader,
+            payload: &[u8],
+        ) -> Bytes {
+            let mut body = BytesMut::new();
+            header.encode(&mut body);
+            body.extend_from_slice(payload);
+            let mut framed = BytesMut::with_capacity(4 + body.len());
+            framed.put_i32(body.len() as i32);
+            framed.extend_from_slice(&body);
+            stream.write_all(&framed).await.unwrap();
+            stream.flush().await.unwrap();
+
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf).await.unwrap();
+            let resp_len = i32::from_be_bytes(len_buf) as usize;
+            let mut resp_buf = vec![0u8; resp_len];
+            stream.read_exact(&mut resp_buf).await.unwrap();
+            let mut resp = Bytes::from(resp_buf);
+            let rh = ResponseHeader::decode(&mut resp).unwrap();
+            assert_eq!(rh.correlation_id, header.correlation_id);
+            resp
+        }
+
+        let (mut c1, s1) = tokio::io::duplex(64 * 1024);
+        let (mut c2, s2) = tokio::io::duplex(64 * 1024);
+        let e1 = engine.clone();
+        let e2 = engine.clone();
+        let h1 = tokio::spawn(async move { e1.process_connection(s1).await });
+        let h2 = tokio::spawn(async move { e2.process_connection(s2).await });
+
+        let encode_join = |member_id: &str, meta: &'static [u8]| {
+            let req = JoinGroupRequest {
+                group_id: "duplex-cg".into(),
+                session_timeout_ms: 10_000,
+                rebalance_timeout_ms: 5_000,
+                member_id: member_id.into(),
+                group_instance_id: None,
+                protocol_type: "consumer".into(),
+                protocols: vec![JoinGroupRequestProtocol {
+                    name: "range".into(),
+                    metadata: Bytes::from_static(meta),
+                }],
+            };
+            let mut buf = BytesMut::new();
+            req.encode(&mut buf, 5);
+            buf.freeze()
+        };
+
+        // 1. Consumer 1 JoinGroup v5 with empty member_id -> MemberIdRequired
+        let hdr = RequestHeader::new(ApiKey::JoinGroup, 5, 1, Some("c1"));
+        let mut resp = send_frame(&mut c1, &hdr, &encode_join("", b"sub-c1")).await;
+        let jg0 = JoinGroupResponse::decode(&mut resp, 5).unwrap();
+        assert_eq!(jg0.error_code, KafkaErrorCode::MemberIdRequired);
+        let m1 = jg0.member_id;
+
+        // 2. Consumer 1 rejoins -> immediate leader in gen 1
+        let hdr = RequestHeader::new(ApiKey::JoinGroup, 5, 2, Some("c1"));
+        let mut resp = send_frame(&mut c1, &hdr, &encode_join(&m1, b"sub-c1")).await;
+        let jg1 = JoinGroupResponse::decode(&mut resp, 5).unwrap();
+        assert_eq!(jg1.error_code, KafkaErrorCode::None);
+        assert_eq!(jg1.generation_id, 1);
+        assert_eq!(jg1.leader, m1);
+        assert_eq!(jg1.members.len(), 1);
+        assert_eq!(jg1.members[0].metadata, Bytes::from_static(b"sub-c1"));
+
+        // 3. Consumer 1 SyncGroup v3
+        let mut sg_buf = BytesMut::new();
+        SyncGroupRequest {
+            group_id: "duplex-cg".into(),
+            generation_id: 1,
+            member_id: m1.clone(),
+            group_instance_id: None,
+            assignments: vec![SyncGroupRequestAssignment {
+                member_id: m1.clone(),
+                assignment: Bytes::from_static(b"all-parts"),
+            }],
+        }
+        .encode(&mut sg_buf, 3);
+        let hdr = RequestHeader::new(ApiKey::SyncGroup, 3, 3, Some("c1"));
+        let mut resp = send_frame(&mut c1, &hdr, &sg_buf).await;
+        let sg1 = SyncGroupResponse::decode(&mut resp, 3).unwrap();
+        assert_eq!(sg1.error_code, KafkaErrorCode::None);
+        assert_eq!(sg1.assignment, Bytes::from_static(b"all-parts"));
+
+        // 4. Consumer 2 obtains member_id and initiates rebalance on its connection
+        let hdr = RequestHeader::new(ApiKey::JoinGroup, 5, 10, Some("c2"));
+        let mut resp = send_frame(&mut c2, &hdr, &encode_join("", b"sub-c2")).await;
+        let jg_c2_0 = JoinGroupResponse::decode(&mut resp, 5).unwrap();
+        assert_eq!(jg_c2_0.error_code, KafkaErrorCode::MemberIdRequired);
+        let m2 = jg_c2_0.member_id;
+
+        let m2_for_task = m2.clone();
+        let c2_join_payload = encode_join(&m2, b"sub-c2");
+        let c2_task = tokio::spawn(async move {
+            let hdr = RequestHeader::new(ApiKey::JoinGroup, 5, 11, Some("c2"));
+            let mut resp = send_frame(&mut c2, &hdr, &c2_join_payload).await;
+            let jg = JoinGroupResponse::decode(&mut resp, 5).unwrap();
+            assert_eq!(jg.error_code, KafkaErrorCode::None);
+            assert_eq!(jg.generation_id, 2);
+            assert!(jg.members.is_empty()); // follower
+
+            // Follower sends SyncGroup immediately (waits on sync barrier for leader)
+            let mut sg_buf = BytesMut::new();
+            SyncGroupRequest {
+                group_id: "duplex-cg".into(),
+                generation_id: 2,
+                member_id: m2_for_task.clone(),
+                group_instance_id: None,
+                assignments: Vec::new(),
+            }
+            .encode(&mut sg_buf, 3);
+            let hdr = RequestHeader::new(ApiKey::SyncGroup, 3, 12, Some("c2"));
+            let mut resp = send_frame(&mut c2, &hdr, &sg_buf).await;
+            let sg = SyncGroupResponse::decode(&mut resp, 3).unwrap();
+            assert_eq!(sg.error_code, KafkaErrorCode::None);
+            assert_eq!(sg.assignment, Bytes::from_static(b"p2-p3"));
+
+            // LeaveGroup v3 cleanly
+            let mut lg_buf = BytesMut::new();
+            LeaveGroupRequest {
+                group_id: "duplex-cg".into(),
+                member_id: m2_for_task.clone(),
+                members: vec![LeaveGroupMember {
+                    member_id: m2_for_task.clone(),
+                    group_instance_id: None,
+                }],
+            }
+            .encode(&mut lg_buf, 3);
+            let hdr = RequestHeader::new(ApiKey::LeaveGroup, 3, 13, Some("c2"));
+            let mut resp = send_frame(&mut c2, &hdr, &lg_buf).await;
+            let lg = LeaveGroupResponse::decode(&mut resp, 3).unwrap();
+            assert_eq!(lg.error_code, KafkaErrorCode::None);
+            assert_eq!(lg.members.len(), 1);
+            assert_eq!(lg.members[0].error_code, KafkaErrorCode::None);
+            drop(c2);
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        // 5. Consumer 1 heartbeats -> gets RebalanceInProgress, rejoins gen 2 as leader
+        let mut hb_buf = BytesMut::new();
+        HeartbeatRequest {
+            group_id: "duplex-cg".into(),
+            generation_id: 1,
+            member_id: m1.clone(),
+            group_instance_id: None,
+        }
+        .encode(&mut hb_buf, 3);
+        let hdr = RequestHeader::new(ApiKey::Heartbeat, 3, 4, Some("c1"));
+        let mut resp = send_frame(&mut c1, &hdr, &hb_buf).await;
+        let hb = HeartbeatResponse::decode(&mut resp, 3).unwrap();
+        assert_eq!(hb.error_code, KafkaErrorCode::RebalanceInProgress);
+
+        let hdr = RequestHeader::new(ApiKey::JoinGroup, 5, 5, Some("c1"));
+        let mut resp = send_frame(&mut c1, &hdr, &encode_join(&m1, b"sub-c1")).await;
+        let jg2 = JoinGroupResponse::decode(&mut resp, 5).unwrap();
+        assert_eq!(jg2.error_code, KafkaErrorCode::None);
+        assert_eq!(jg2.generation_id, 2);
+        assert_eq!(jg2.leader, m1);
+        assert_eq!(jg2.members.len(), 2);
+
+        // 6. Leader submits assignments for both members, waking follower c2
+        let mut sg2_buf = BytesMut::new();
+        SyncGroupRequest {
+            group_id: "duplex-cg".into(),
+            generation_id: 2,
+            member_id: m1.clone(),
+            group_instance_id: None,
+            assignments: vec![
+                SyncGroupRequestAssignment {
+                    member_id: m1.clone(),
+                    assignment: Bytes::from_static(b"p0-p1"),
+                },
+                SyncGroupRequestAssignment {
+                    member_id: m2.clone(),
+                    assignment: Bytes::from_static(b"p2-p3"),
+                },
+            ],
+        }
+        .encode(&mut sg2_buf, 3);
+        let hdr = RequestHeader::new(ApiKey::SyncGroup, 3, 6, Some("c1"));
+        let mut resp = send_frame(&mut c1, &hdr, &sg2_buf).await;
+        let sg2 = SyncGroupResponse::decode(&mut resp, 3).unwrap();
+        assert_eq!(sg2.error_code, KafkaErrorCode::None);
+        assert_eq!(sg2.assignment, Bytes::from_static(b"p0-p1"));
+
+        // Wait for c2 to finish SyncGroup + LeaveGroup v3
+        c2_task.await.unwrap();
+
+        // 7. OffsetFetch with topics=None returns all committed offsets for group
+        engine
+            .coordinator
+            .commit_offset("duplex-cg", TopicPartition::new("orders", 0), 42);
+        let mut of_buf = BytesMut::new();
+        OffsetFetchRequest {
+            group_id: "duplex-cg".into(),
+            topics: None,
+        }
+        .encode(&mut of_buf, 5);
+        let hdr = RequestHeader::new(ApiKey::OffsetFetch, 5, 7, Some("c1"));
+        let mut resp = send_frame(&mut c1, &hdr, &of_buf).await;
+        let of_resp = OffsetFetchResponse::decode(&mut resp, 5).unwrap();
+        assert_eq!(of_resp.error_code, KafkaErrorCode::None);
+        assert_eq!(of_resp.topics.len(), 1);
+        assert_eq!(of_resp.topics[0].topic, "orders");
+        assert_eq!(of_resp.topics[0].partitions[0].offset, 42);
+
+        drop(c1);
+        h1.await.unwrap().unwrap();
+        h2.await.unwrap().unwrap();
     }
 }

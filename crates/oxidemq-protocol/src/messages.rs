@@ -2320,6 +2320,197 @@ impl OffsetFetchResponse {
 }
 
 // ==========================================
+// JoinGroup (Key 11)
+// ==========================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinGroupRequestProtocol {
+    pub name: String,
+    pub metadata: Bytes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinGroupRequest {
+    pub group_id: String,
+    pub session_timeout_ms: i32,
+    pub rebalance_timeout_ms: i32,
+    pub member_id: String,
+    pub group_instance_id: Option<String>,
+    pub protocol_type: String,
+    pub protocols: Vec<JoinGroupRequestProtocol>,
+}
+
+impl JoinGroupRequest {
+    pub fn decode(src: &mut Bytes, version: i16) -> Result<Self> {
+        let group_id = KafkaDecoder::read_string(src)?.unwrap_or_default();
+        if src.remaining() < 4 {
+            return Err(OxideMqError::Protocol(
+                "Truncated JoinGroup session_timeout_ms".into(),
+            ));
+        }
+        let session_timeout_ms = src.get_i32();
+        let rebalance_timeout_ms = if version >= 1 {
+            if src.remaining() < 4 {
+                return Err(OxideMqError::Protocol(
+                    "Truncated JoinGroup rebalance_timeout_ms".into(),
+                ));
+            }
+            src.get_i32()
+        } else {
+            session_timeout_ms
+        };
+        let member_id = KafkaDecoder::read_string(src)?.unwrap_or_default();
+        let group_instance_id = if version >= 5 {
+            KafkaDecoder::read_string(src)?
+        } else {
+            None
+        };
+        let protocol_type = KafkaDecoder::read_string(src)?.unwrap_or_default();
+        if src.remaining() < 4 {
+            return Err(OxideMqError::Protocol(
+                "Truncated JoinGroup protocols length".into(),
+            ));
+        }
+        let protocol_count = src.get_i32();
+        if protocol_count < 0 {
+            return Err(OxideMqError::Protocol(
+                "Negative JoinGroup protocols length".into(),
+            ));
+        }
+        let mut protocols = Vec::with_capacity(protocol_count as usize);
+        for _ in 0..protocol_count {
+            let name = KafkaDecoder::read_string(src)?.unwrap_or_default();
+            let metadata = KafkaDecoder::read_bytes(src)?.unwrap_or_default();
+            protocols.push(JoinGroupRequestProtocol { name, metadata });
+        }
+        Ok(Self {
+            group_id,
+            session_timeout_ms,
+            rebalance_timeout_ms,
+            member_id,
+            group_instance_id,
+            protocol_type,
+            protocols,
+        })
+    }
+
+    pub fn encode(&self, dst: &mut BytesMut, version: i16) {
+        KafkaEncoder::write_string(dst, Some(&self.group_id));
+        dst.put_i32(self.session_timeout_ms);
+        if version >= 1 {
+            dst.put_i32(self.rebalance_timeout_ms);
+        }
+        KafkaEncoder::write_string(dst, Some(&self.member_id));
+        if version >= 5 {
+            KafkaEncoder::write_string(dst, self.group_instance_id.as_deref());
+        }
+        KafkaEncoder::write_string(dst, Some(&self.protocol_type));
+        dst.put_i32(self.protocols.len() as i32);
+        for p in &self.protocols {
+            KafkaEncoder::write_string(dst, Some(&p.name));
+            KafkaEncoder::write_bytes(dst, Some(&p.metadata));
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinGroupResponseMember {
+    pub member_id: String,
+    pub group_instance_id: Option<String>,
+    pub metadata: Bytes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinGroupResponse {
+    pub throttle_time_ms: i32,
+    pub error_code: KafkaErrorCode,
+    pub generation_id: i32,
+    pub protocol_name: String,
+    pub leader: String,
+    pub member_id: String,
+    pub members: Vec<JoinGroupResponseMember>,
+}
+
+impl JoinGroupResponse {
+    pub fn encode(&self, dst: &mut BytesMut, version: i16) {
+        if version >= 2 {
+            dst.put_i32(self.throttle_time_ms);
+        }
+        dst.put_i16(self.error_code.code());
+        dst.put_i32(self.generation_id);
+        KafkaEncoder::write_string(dst, Some(&self.protocol_name));
+        KafkaEncoder::write_string(dst, Some(&self.leader));
+        KafkaEncoder::write_string(dst, Some(&self.member_id));
+        dst.put_i32(self.members.len() as i32);
+        for m in &self.members {
+            KafkaEncoder::write_string(dst, Some(&m.member_id));
+            if version >= 5 {
+                KafkaEncoder::write_string(dst, m.group_instance_id.as_deref());
+            }
+            KafkaEncoder::write_bytes(dst, Some(&m.metadata));
+        }
+    }
+
+    pub fn decode(src: &mut Bytes, version: i16) -> Result<Self> {
+        let throttle_time_ms = if version >= 2 {
+            if src.remaining() < 4 {
+                return Err(OxideMqError::Protocol(
+                    "Truncated JoinGroupResponse throttle_time_ms".into(),
+                ));
+            }
+            src.get_i32()
+        } else {
+            0
+        };
+        if src.remaining() < 6 {
+            return Err(OxideMqError::Protocol(
+                "Truncated JoinGroupResponse header".into(),
+            ));
+        }
+        let error_code = KafkaErrorCode::from_i16(src.get_i16());
+        let generation_id = src.get_i32();
+        let protocol_name = KafkaDecoder::read_string(src)?.unwrap_or_default();
+        let leader = KafkaDecoder::read_string(src)?.unwrap_or_default();
+        let member_id = KafkaDecoder::read_string(src)?.unwrap_or_default();
+        if src.remaining() < 4 {
+            return Err(OxideMqError::Protocol(
+                "Truncated JoinGroupResponse members length".into(),
+            ));
+        }
+        let member_count = src.get_i32();
+        if member_count < 0 {
+            return Err(OxideMqError::Protocol(
+                "Negative JoinGroupResponse members length".into(),
+            ));
+        }
+        let mut members = Vec::with_capacity(member_count as usize);
+        for _ in 0..member_count {
+            let m_id = KafkaDecoder::read_string(src)?.unwrap_or_default();
+            let group_instance_id = if version >= 5 {
+                KafkaDecoder::read_string(src)?
+            } else {
+                None
+            };
+            let metadata = KafkaDecoder::read_bytes(src)?.unwrap_or_default();
+            members.push(JoinGroupResponseMember {
+                member_id: m_id,
+                group_instance_id,
+                metadata,
+            });
+        }
+        Ok(Self {
+            throttle_time_ms,
+            error_code,
+            generation_id,
+            protocol_name,
+            leader,
+            member_id,
+            members,
+        })
+    }
+}
+
+// ==========================================
 // Heartbeat (Key 12)
 // ==========================================
 
@@ -2328,24 +2519,39 @@ pub struct HeartbeatRequest {
     pub group_id: String,
     pub generation_id: i32,
     pub member_id: String,
+    pub group_instance_id: Option<String>,
 }
 
 impl HeartbeatRequest {
-    pub fn decode(src: &mut Bytes, _version: i16) -> Result<Self> {
+    pub fn decode(src: &mut Bytes, version: i16) -> Result<Self> {
         let group_id = KafkaDecoder::read_string(src)?.unwrap_or_default();
+        if src.remaining() < 4 {
+            return Err(OxideMqError::Protocol(
+                "Truncated Heartbeat generation_id".into(),
+            ));
+        }
         let generation_id = src.get_i32();
         let member_id = KafkaDecoder::read_string(src)?.unwrap_or_default();
+        let group_instance_id = if version >= 3 {
+            KafkaDecoder::read_string(src)?
+        } else {
+            None
+        };
         Ok(Self {
             group_id,
             generation_id,
             member_id,
+            group_instance_id,
         })
     }
 
-    pub fn encode(&self, dst: &mut BytesMut, _version: i16) {
+    pub fn encode(&self, dst: &mut BytesMut, version: i16) {
         KafkaEncoder::write_string(dst, Some(&self.group_id));
         dst.put_i32(self.generation_id);
         KafkaEncoder::write_string(dst, Some(&self.member_id));
+        if version >= 3 {
+            KafkaEncoder::write_string(dst, self.group_instance_id.as_deref());
+        }
     }
 }
 
@@ -2378,31 +2584,99 @@ impl HeartbeatResponse {
 // ==========================================
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaveGroupMember {
+    pub member_id: String,
+    pub group_instance_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaveGroupRequest {
     pub group_id: String,
     pub member_id: String,
+    pub members: Vec<LeaveGroupMember>,
 }
 
 impl LeaveGroupRequest {
-    pub fn decode(src: &mut Bytes, _version: i16) -> Result<Self> {
+    pub fn decode(src: &mut Bytes, version: i16) -> Result<Self> {
         let group_id = KafkaDecoder::read_string(src)?.unwrap_or_default();
-        let member_id = KafkaDecoder::read_string(src)?.unwrap_or_default();
-        Ok(Self {
-            group_id,
-            member_id,
-        })
+        if version >= 3 {
+            if src.remaining() < 4 {
+                return Err(OxideMqError::Protocol(
+                    "Truncated LeaveGroup members length".into(),
+                ));
+            }
+            let count = src.get_i32();
+            if count < 0 {
+                return Err(OxideMqError::Protocol(
+                    "Negative LeaveGroup members length".into(),
+                ));
+            }
+            let mut members = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                let m_id = KafkaDecoder::read_string(src)?.unwrap_or_default();
+                let group_instance_id = KafkaDecoder::read_string(src)?;
+                members.push(LeaveGroupMember {
+                    member_id: m_id,
+                    group_instance_id,
+                });
+            }
+            let member_id = members
+                .first()
+                .map(|m| m.member_id.clone())
+                .unwrap_or_default();
+            Ok(Self {
+                group_id,
+                member_id,
+                members,
+            })
+        } else {
+            let member_id = KafkaDecoder::read_string(src)?.unwrap_or_default();
+            let members = vec![LeaveGroupMember {
+                member_id: member_id.clone(),
+                group_instance_id: None,
+            }];
+            Ok(Self {
+                group_id,
+                member_id,
+                members,
+            })
+        }
     }
 
-    pub fn encode(&self, dst: &mut BytesMut, _version: i16) {
+    pub fn encode(&self, dst: &mut BytesMut, version: i16) {
         KafkaEncoder::write_string(dst, Some(&self.group_id));
-        KafkaEncoder::write_string(dst, Some(&self.member_id));
+        if version >= 3 {
+            if !self.members.is_empty() {
+                dst.put_i32(self.members.len() as i32);
+                for m in &self.members {
+                    KafkaEncoder::write_string(dst, Some(&m.member_id));
+                    KafkaEncoder::write_string(dst, m.group_instance_id.as_deref());
+                }
+            } else if !self.member_id.is_empty() {
+                dst.put_i32(1);
+                KafkaEncoder::write_string(dst, Some(&self.member_id));
+                KafkaEncoder::write_string(dst, None);
+            } else {
+                dst.put_i32(0);
+            }
+        } else {
+            KafkaEncoder::write_string(dst, Some(&self.member_id));
+        }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaveGroupMemberResponse {
+    pub member_id: String,
+    pub group_instance_id: Option<String>,
+    pub error_code: KafkaErrorCode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaveGroupResponse {
     pub throttle_time_ms: i32,
     pub error_code: KafkaErrorCode,
+    pub members: Vec<LeaveGroupMemberResponse>,
 }
 
 impl LeaveGroupResponse {
@@ -2411,14 +2685,170 @@ impl LeaveGroupResponse {
             dst.put_i32(self.throttle_time_ms);
         }
         dst.put_i16(self.error_code.code());
+        if version >= 3 {
+            dst.put_i32(self.members.len() as i32);
+            for m in &self.members {
+                KafkaEncoder::write_string(dst, Some(&m.member_id));
+                KafkaEncoder::write_string(dst, m.group_instance_id.as_deref());
+                dst.put_i16(m.error_code.code());
+            }
+        }
     }
 
     pub fn decode(src: &mut Bytes, version: i16) -> Result<Self> {
         let throttle_time_ms = if version >= 1 { src.get_i32() } else { 0 };
         let error_code = KafkaErrorCode::from_i16(src.get_i16());
+        let members = if version >= 3 {
+            if src.remaining() < 4 {
+                return Err(OxideMqError::Protocol(
+                    "Truncated LeaveGroupResponse members length".into(),
+                ));
+            }
+            let count = src.get_i32();
+            if count < 0 {
+                return Err(OxideMqError::Protocol(
+                    "Negative LeaveGroupResponse members length".into(),
+                ));
+            }
+            let mut list = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                let member_id = KafkaDecoder::read_string(src)?.unwrap_or_default();
+                let group_instance_id = KafkaDecoder::read_string(src)?;
+                let member_err = KafkaErrorCode::from_i16(src.get_i16());
+                list.push(LeaveGroupMemberResponse {
+                    member_id,
+                    group_instance_id,
+                    error_code: member_err,
+                });
+            }
+            list
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             throttle_time_ms,
             error_code,
+            members,
+        })
+    }
+}
+
+// ==========================================
+// SyncGroup (Key 14)
+// ==========================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncGroupRequestAssignment {
+    pub member_id: String,
+    pub assignment: Bytes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncGroupRequest {
+    pub group_id: String,
+    pub generation_id: i32,
+    pub member_id: String,
+    pub group_instance_id: Option<String>,
+    pub assignments: Vec<SyncGroupRequestAssignment>,
+}
+
+impl SyncGroupRequest {
+    pub fn decode(src: &mut Bytes, version: i16) -> Result<Self> {
+        let group_id = KafkaDecoder::read_string(src)?.unwrap_or_default();
+        if src.remaining() < 4 {
+            return Err(OxideMqError::Protocol(
+                "Truncated SyncGroup generation_id".into(),
+            ));
+        }
+        let generation_id = src.get_i32();
+        let member_id = KafkaDecoder::read_string(src)?.unwrap_or_default();
+        let group_instance_id = if version >= 3 {
+            KafkaDecoder::read_string(src)?
+        } else {
+            None
+        };
+        if src.remaining() < 4 {
+            return Err(OxideMqError::Protocol(
+                "Truncated SyncGroup assignments length".into(),
+            ));
+        }
+        let count = src.get_i32();
+        if count < 0 {
+            return Err(OxideMqError::Protocol(
+                "Negative SyncGroup assignments length".into(),
+            ));
+        }
+        let mut assignments = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let m_id = KafkaDecoder::read_string(src)?.unwrap_or_default();
+            let assignment = KafkaDecoder::read_bytes(src)?.unwrap_or_default();
+            assignments.push(SyncGroupRequestAssignment {
+                member_id: m_id,
+                assignment,
+            });
+        }
+        Ok(Self {
+            group_id,
+            generation_id,
+            member_id,
+            group_instance_id,
+            assignments,
+        })
+    }
+
+    pub fn encode(&self, dst: &mut BytesMut, version: i16) {
+        KafkaEncoder::write_string(dst, Some(&self.group_id));
+        dst.put_i32(self.generation_id);
+        KafkaEncoder::write_string(dst, Some(&self.member_id));
+        if version >= 3 {
+            KafkaEncoder::write_string(dst, self.group_instance_id.as_deref());
+        }
+        dst.put_i32(self.assignments.len() as i32);
+        for a in &self.assignments {
+            KafkaEncoder::write_string(dst, Some(&a.member_id));
+            KafkaEncoder::write_bytes(dst, Some(&a.assignment));
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncGroupResponse {
+    pub throttle_time_ms: i32,
+    pub error_code: KafkaErrorCode,
+    pub assignment: Bytes,
+}
+
+impl SyncGroupResponse {
+    pub fn encode(&self, dst: &mut BytesMut, version: i16) {
+        if version >= 1 {
+            dst.put_i32(self.throttle_time_ms);
+        }
+        dst.put_i16(self.error_code.code());
+        KafkaEncoder::write_bytes(dst, Some(&self.assignment));
+    }
+
+    pub fn decode(src: &mut Bytes, version: i16) -> Result<Self> {
+        let throttle_time_ms = if version >= 1 {
+            if src.remaining() < 4 {
+                return Err(OxideMqError::Protocol(
+                    "Truncated SyncGroupResponse throttle_time_ms".into(),
+                ));
+            }
+            src.get_i32()
+        } else {
+            0
+        };
+        if src.remaining() < 2 {
+            return Err(OxideMqError::Protocol(
+                "Truncated SyncGroupResponse error_code".into(),
+            ));
+        }
+        let error_code = KafkaErrorCode::from_i16(src.get_i16());
+        let assignment = KafkaDecoder::read_bytes(src)?.unwrap_or_default();
+        Ok(Self {
+            throttle_time_ms,
+            error_code,
+            assignment,
         })
     }
 }
@@ -5715,42 +6145,216 @@ mod tests {
             group_id: "group-hb".into(),
             generation_id: 2,
             member_id: "member-hb".into(),
+            group_instance_id: Some("inst-1".into()),
         };
-        let mut buf = BytesMut::new();
-        hb_req.encode(&mut buf, 1);
-        let mut read_buf = buf.freeze();
-        let decoded = HeartbeatRequest::decode(&mut read_buf, 1).unwrap();
-        assert_eq!(decoded.group_id, "group-hb");
+        for v in 0..=3 {
+            let mut buf = BytesMut::new();
+            hb_req.encode(&mut buf, v);
+            let mut read_buf = buf.freeze();
+            let decoded = HeartbeatRequest::decode(&mut read_buf, v).unwrap();
+            assert_eq!(decoded.group_id, "group-hb");
+            assert_eq!(decoded.generation_id, 2);
+            assert_eq!(decoded.member_id, "member-hb");
+            if v >= 3 {
+                assert_eq!(decoded.group_instance_id.as_deref(), Some("inst-1"));
+            } else {
+                assert_eq!(decoded.group_instance_id, None);
+            }
+            assert!(read_buf.is_empty());
+        }
 
         let hb_resp = HeartbeatResponse {
-            throttle_time_ms: 0,
+            throttle_time_ms: 5,
             error_code: KafkaErrorCode::None,
         };
-        let mut buf = BytesMut::new();
-        hb_resp.encode(&mut buf, 1);
-        let mut read_buf = buf.freeze();
-        let decoded = HeartbeatResponse::decode(&mut read_buf, 1).unwrap();
-        assert_eq!(decoded.error_code, KafkaErrorCode::None);
+        for v in 0..=3 {
+            let mut buf = BytesMut::new();
+            hb_resp.encode(&mut buf, v);
+            let mut read_buf = buf.freeze();
+            let decoded = HeartbeatResponse::decode(&mut read_buf, v).unwrap();
+            assert_eq!(decoded.error_code, KafkaErrorCode::None);
+            assert_eq!(decoded.throttle_time_ms, if v >= 1 { 5 } else { 0 });
+            assert!(read_buf.is_empty());
+        }
 
         let lg_req = LeaveGroupRequest {
             group_id: "group-lg".into(),
             member_id: "member-lg".into(),
+            members: vec![LeaveGroupMember {
+                member_id: "member-lg".into(),
+                group_instance_id: Some("static-1".into()),
+            }],
         };
-        let mut buf = BytesMut::new();
-        lg_req.encode(&mut buf, 1);
-        let mut read_buf = buf.freeze();
-        let decoded = LeaveGroupRequest::decode(&mut read_buf, 1).unwrap();
-        assert_eq!(decoded.group_id, "group-lg");
+        for v in 0..=3 {
+            let mut buf = BytesMut::new();
+            lg_req.encode(&mut buf, v);
+            let mut read_buf = buf.freeze();
+            let decoded = LeaveGroupRequest::decode(&mut read_buf, v).unwrap();
+            assert_eq!(decoded.group_id, "group-lg");
+            assert_eq!(decoded.member_id, "member-lg");
+            if v >= 3 {
+                assert_eq!(decoded.members.len(), 1);
+                assert_eq!(
+                    decoded.members[0].group_instance_id.as_deref(),
+                    Some("static-1")
+                );
+            }
+            assert!(read_buf.is_empty());
+        }
 
         let lg_resp = LeaveGroupResponse {
-            throttle_time_ms: 0,
+            throttle_time_ms: 7,
             error_code: KafkaErrorCode::None,
+            members: vec![LeaveGroupMemberResponse {
+                member_id: "member-lg".into(),
+                group_instance_id: Some("static-1".into()),
+                error_code: KafkaErrorCode::None,
+            }],
         };
-        let mut buf = BytesMut::new();
-        lg_resp.encode(&mut buf, 1);
-        let mut read_buf = buf.freeze();
-        let decoded = LeaveGroupResponse::decode(&mut read_buf, 1).unwrap();
-        assert_eq!(decoded.error_code, KafkaErrorCode::None);
+        for v in 0..=3 {
+            let mut buf = BytesMut::new();
+            lg_resp.encode(&mut buf, v);
+            let mut read_buf = buf.freeze();
+            let decoded = LeaveGroupResponse::decode(&mut read_buf, v).unwrap();
+            assert_eq!(decoded.error_code, KafkaErrorCode::None);
+            assert_eq!(decoded.throttle_time_ms, if v >= 1 { 7 } else { 0 });
+            if v >= 3 {
+                assert_eq!(decoded.members.len(), 1);
+                assert_eq!(decoded.members[0].member_id, "member-lg");
+            } else {
+                assert!(decoded.members.is_empty());
+            }
+            assert!(read_buf.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_join_group_and_sync_group_codec_all_versions() {
+        let jg_req = JoinGroupRequest {
+            group_id: "cg-1".into(),
+            session_timeout_ms: 10_000,
+            rebalance_timeout_ms: 30_000,
+            member_id: "client-1-00000001".into(),
+            group_instance_id: Some("instance-a".into()),
+            protocol_type: "consumer".into(),
+            protocols: vec![
+                JoinGroupRequestProtocol {
+                    name: "range".into(),
+                    metadata: Bytes::from_static(&[0x00, 0x01, 0x02]),
+                },
+                JoinGroupRequestProtocol {
+                    name: "cooperative-sticky".into(),
+                    metadata: Bytes::from_static(&[0x03, 0x04]),
+                },
+            ],
+        };
+        for v in 0..=5 {
+            let mut buf = BytesMut::new();
+            jg_req.encode(&mut buf, v);
+            let mut read_buf = buf.freeze();
+            let decoded = JoinGroupRequest::decode(&mut read_buf, v).unwrap();
+            assert_eq!(decoded.group_id, "cg-1");
+            assert_eq!(decoded.session_timeout_ms, 10_000);
+            assert_eq!(
+                decoded.rebalance_timeout_ms,
+                if v >= 1 { 30_000 } else { 10_000 }
+            );
+            assert_eq!(decoded.member_id, "client-1-00000001");
+            assert_eq!(
+                decoded.group_instance_id.as_deref(),
+                if v >= 5 { Some("instance-a") } else { None }
+            );
+            assert_eq!(decoded.protocol_type, "consumer");
+            assert_eq!(decoded.protocols.len(), 2);
+            assert_eq!(decoded.protocols[0].name, "range");
+            assert_eq!(
+                decoded.protocols[0].metadata,
+                Bytes::from_static(&[0, 1, 2])
+            );
+            assert!(read_buf.is_empty());
+        }
+
+        let jg_resp = JoinGroupResponse {
+            throttle_time_ms: 12,
+            error_code: KafkaErrorCode::None,
+            generation_id: 3,
+            protocol_name: "range".into(),
+            leader: "client-1-00000001".into(),
+            member_id: "client-1-00000001".into(),
+            members: vec![JoinGroupResponseMember {
+                member_id: "client-1-00000001".into(),
+                group_instance_id: Some("instance-a".into()),
+                metadata: Bytes::from_static(&[0xAA, 0xBB]),
+            }],
+        };
+        for v in 0..=5 {
+            let mut buf = BytesMut::new();
+            jg_resp.encode(&mut buf, v);
+            let mut read_buf = buf.freeze();
+            let decoded = JoinGroupResponse::decode(&mut read_buf, v).unwrap();
+            assert_eq!(decoded.throttle_time_ms, if v >= 2 { 12 } else { 0 });
+            assert_eq!(decoded.error_code, KafkaErrorCode::None);
+            assert_eq!(decoded.generation_id, 3);
+            assert_eq!(decoded.protocol_name, "range");
+            assert_eq!(decoded.leader, "client-1-00000001");
+            assert_eq!(decoded.member_id, "client-1-00000001");
+            assert_eq!(decoded.members.len(), 1);
+            assert_eq!(
+                decoded.members[0].group_instance_id.as_deref(),
+                if v >= 5 { Some("instance-a") } else { None }
+            );
+            assert_eq!(
+                decoded.members[0].metadata,
+                Bytes::from_static(&[0xAA, 0xBB])
+            );
+            assert!(read_buf.is_empty());
+        }
+
+        let sg_req = SyncGroupRequest {
+            group_id: "cg-1".into(),
+            generation_id: 3,
+            member_id: "client-1-00000001".into(),
+            group_instance_id: Some("instance-a".into()),
+            assignments: vec![SyncGroupRequestAssignment {
+                member_id: "client-1-00000001".into(),
+                assignment: Bytes::from_static(&[0x10, 0x20, 0x30]),
+            }],
+        };
+        for v in 0..=3 {
+            let mut buf = BytesMut::new();
+            sg_req.encode(&mut buf, v);
+            let mut read_buf = buf.freeze();
+            let decoded = SyncGroupRequest::decode(&mut read_buf, v).unwrap();
+            assert_eq!(decoded.group_id, "cg-1");
+            assert_eq!(decoded.generation_id, 3);
+            assert_eq!(decoded.member_id, "client-1-00000001");
+            assert_eq!(
+                decoded.group_instance_id.as_deref(),
+                if v >= 3 { Some("instance-a") } else { None }
+            );
+            assert_eq!(decoded.assignments.len(), 1);
+            assert_eq!(
+                decoded.assignments[0].assignment,
+                Bytes::from_static(&[0x10, 0x20, 0x30])
+            );
+            assert!(read_buf.is_empty());
+        }
+
+        let sg_resp = SyncGroupResponse {
+            throttle_time_ms: 4,
+            error_code: KafkaErrorCode::None,
+            assignment: Bytes::from_static(&[0x10, 0x20, 0x30]),
+        };
+        for v in 0..=3 {
+            let mut buf = BytesMut::new();
+            sg_resp.encode(&mut buf, v);
+            let mut read_buf = buf.freeze();
+            let decoded = SyncGroupResponse::decode(&mut read_buf, v).unwrap();
+            assert_eq!(decoded.throttle_time_ms, if v >= 1 { 4 } else { 0 });
+            assert_eq!(decoded.error_code, KafkaErrorCode::None);
+            assert_eq!(decoded.assignment, Bytes::from_static(&[0x10, 0x20, 0x30]));
+            assert!(read_buf.is_empty());
+        }
     }
 
     #[test]

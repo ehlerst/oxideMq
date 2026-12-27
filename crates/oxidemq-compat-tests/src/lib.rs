@@ -1597,6 +1597,7 @@ mod tests {
         let leave_req = LeaveGroupRequest {
             group_id: "e2e-order-group".into(),
             member_id: member_id.clone(),
+            members: Vec::new(),
         };
         leave_req.encode(&mut leave_buf, 1);
         let mut leave_frame = BytesMut::new();
