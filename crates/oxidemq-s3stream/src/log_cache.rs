@@ -50,6 +50,18 @@ struct ShardSlot {
     inner: RwLock<CacheShard>,
 }
 
+/// Extracts the record count of a Kafka RecordBatch v2 payload (`last_offset_delta + 1`),
+/// defaulting to 1 for raw/non-v2 payloads.
+#[inline]
+pub(crate) fn batch_record_count(payload: &[u8]) -> i64 {
+    if payload.len() >= 27 && payload[16] == 2 {
+        let delta = i32::from_be_bytes([payload[23], payload[24], payload[25], payload[26]]);
+        (delta as i64).max(0) + 1
+    } else {
+        1
+    }
+}
+
 /// High-speed, lock-sharded Tier 1 in-memory cache holding recently committed records.
 /// Delivers sub-microsecond tailing reads with lock-free atomic byte accounting and O(1) FIFO eviction.
 #[derive(Debug)]
@@ -210,8 +222,10 @@ impl LogCache {
         }
     }
 
-    /// Retrieves contiguous records starting at `start_offset` up to `max_bytes`.
-    /// If the start offset is not in cache, records a miss.
+    /// Retrieves contiguous batches covering `start_offset` up to `max_bytes`.
+    /// Supports both single-record entries and multi-record Kafka RecordBatch v2 payloads
+    /// (stepping by each batch's `last_offset_delta + 1`, including mid-batch start offsets).
+    /// If `start_offset` is not covered in cache, records a miss and returns `None`.
     #[optimize(speed)]
     pub fn read_range(
         &self,
@@ -228,24 +242,39 @@ impl LogCache {
             }
         };
 
-        // Check if start_offset is present
-        if !stream_map.contains_key(&start_offset) {
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
+        // Locate the batch covering `start_offset` (exact base offset or mid-batch offset).
+        let first_base_off = match stream_map.range(..=start_offset).next_back() {
+            Some((&base_off, payload)) => {
+                let end_excl = base_off.saturating_add(batch_record_count(payload));
+                if start_offset < end_excl {
+                    base_off
+                } else {
+                    self.misses.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+            }
+            None => {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        };
 
         let mut result = Vec::new();
-        let mut total_bytes = 0;
+        let mut total_bytes = 0usize;
+        let mut expected_offset = first_base_off;
 
-        for (expected_offset, (&off, payload)) in
-            (start_offset..).zip(stream_map.range(start_offset..))
-        {
+        for (&off, payload) in stream_map.range(first_base_off..) {
             if off != expected_offset {
                 // Gap in cache
                 break;
             }
+            if !result.is_empty() && total_bytes.saturating_add(payload.len()) > max_bytes {
+                break;
+            }
+            let rec_count = batch_record_count(payload);
             result.push((off, payload.clone()));
             total_bytes += payload.len();
+            expected_offset = off.saturating_add(rec_count);
 
             if total_bytes >= max_bytes {
                 break;
@@ -424,5 +453,41 @@ mod tests {
             "Cache size {} drifted too far above cap",
             cache.current_size_bytes()
         );
+    }
+
+    #[test]
+    fn test_log_cache_multi_record_batch_stepping_and_mid_batch_lookup() {
+        let cache = LogCache::new(1024 * 1024);
+
+        // Construct 8 synthetic Kafka RecordBatch v2 payloads with 50 records each (last_offset_delta = 49).
+        let make_v2_batch = |base_off: i64, count: i32| -> Bytes {
+            let mut buf = vec![0u8; 256];
+            buf[0..8].copy_from_slice(&base_off.to_be_bytes());
+            buf[16] = 2; // magic = 2
+            buf[23..27].copy_from_slice(&(count - 1).to_be_bytes()); // last_offset_delta
+            Bytes::from(buf)
+        };
+
+        for i in 0..8i64 {
+            let base = i * 50;
+            cache.put(7, base, make_v2_batch(base, 50));
+        }
+
+        // Requesting offset 0 with max_bytes = 1024 (4 batches of 256 B) returns 4 contiguous batches.
+        let hit = cache.read_range(7, 0, 1024).unwrap();
+        assert_eq!(hit.len(), 4);
+        assert_eq!(hit[0].0, 0);
+        assert_eq!(hit[1].0, 50);
+        assert_eq!(hit[2].0, 100);
+        assert_eq!(hit[3].0, 150);
+
+        // Requesting a mid-batch offset (e.g., 123 inside batch [100..149]) hits batch 100 and continues!
+        let mid = cache.read_range(7, 123, 10_000).unwrap();
+        assert_eq!(mid.len(), 6);
+        assert_eq!(mid[0].0, 100);
+        assert_eq!(mid[5].0, 350);
+
+        // Requesting beyond the last covered offset (400) is a clean miss.
+        assert!(cache.read_range(7, 400, 1024).is_none());
     }
 }

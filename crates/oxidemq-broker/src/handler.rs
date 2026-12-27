@@ -36,6 +36,7 @@ use oxidemq_protocol::messages::{
     SaslHandshakeResponse, StopReplicaRequest, StopReplicaResponse, SyncGroupRequest,
     SyncGroupResponse, TopicProduceResponse, UpdateMetadataRequest, UpdateMetadataResponse,
 };
+use oxidemq_protocol::parser::KafkaEncoder;
 use oxidemq_protocol::{AclOperation, AclResourceType, ApiKey, KafkaErrorCode};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -59,6 +60,120 @@ fn configured_fetch_compression() -> Option<CompressionCodec> {
             Some(codec)
         }
     })
+}
+
+enum WriteSegment {
+    Header(std::ops::Range<usize>),
+    Payload(Bytes),
+}
+
+impl WriteSegment {
+    #[inline]
+    fn as_slice<'a>(&'a self, headers: &'a [u8]) -> &'a [u8] {
+        match self {
+            WriteSegment::Header(r) => &headers[r.clone()],
+            WriteSegment::Payload(b) => b.as_ref(),
+        }
+    }
+}
+
+#[optimize(speed)]
+async fn write_all_vectored<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    headers: &[u8],
+    segments: &[WriteSegment],
+) -> std::io::Result<()> {
+    const MAX_IOV: usize = 64;
+    let mut seg_idx = 0usize;
+    let mut seg_off = 0usize;
+
+    while seg_idx < segments.len() {
+        let mut iovs = [std::io::IoSlice::new(&[]); MAX_IOV];
+        let mut iov_count = 0usize;
+        let mut idx = seg_idx;
+        let mut off = seg_off;
+
+        while idx < segments.len() && iov_count < MAX_IOV {
+            let slice = segments[idx].as_slice(headers);
+            if off < slice.len() {
+                iovs[iov_count] = std::io::IoSlice::new(&slice[off..]);
+                iov_count += 1;
+            }
+            idx += 1;
+            off = 0;
+        }
+
+        if iov_count == 0 {
+            break;
+        }
+
+        let mut written = stream.write_vectored(&iovs[..iov_count]).await?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write whole vectored fetch response",
+            ));
+        }
+
+        while written > 0 && seg_idx < segments.len() {
+            let rem = segments[seg_idx].as_slice(headers).len() - seg_off;
+            if written >= rem {
+                written -= rem;
+                seg_idx += 1;
+                seg_off = 0;
+            } else {
+                seg_off += written;
+                written = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Filters Kafka RecordBatch v2 control batches and ReadCommitted uncommitted/aborted batches
+/// without copying payload bytes.
+#[inline]
+#[optimize(speed)]
+fn filter_fetch_batches(
+    batches: Vec<(i64, Bytes)>,
+    isolation_level: i8,
+    partition: &crate::partition::Partition,
+) -> Vec<Bytes> {
+    let aborted = if isolation_level == 1 {
+        partition.aborted_transactions()
+    } else {
+        Vec::new()
+    };
+    let lso = if isolation_level == 1 {
+        partition.last_stable_offset()
+    } else {
+        i64::MAX
+    };
+
+    let mut out = Vec::with_capacity(batches.len());
+    for (off, batch_bytes) in batches {
+        if batch_bytes.len() >= 61 && batch_bytes[16] == 2 {
+            let attr = i16::from_be_bytes([batch_bytes[21], batch_bytes[22]]);
+            let is_ctrl = (attr & 0x0020) != 0;
+            if is_ctrl {
+                continue;
+            }
+            if isolation_level == 1 {
+                if off >= lso {
+                    continue;
+                }
+                let is_tx = (attr & 0x0010) != 0;
+                if is_tx {
+                    let pid = i64::from_be_bytes(batch_bytes[39..47].try_into().unwrap());
+                    if aborted.iter().any(|&(apid, _)| apid == pid) {
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(batch_bytes);
+    }
+    out
 }
 
 /// Central broker request execution engine.
@@ -2122,6 +2237,311 @@ impl BrokerEngine {
         Ok(())
     }
 
+    /// High-throughput async Fetch handler for live TCP connections:
+    /// 1. Resolves hot Tier 1 `LogCache` / Tier 2 `BlockCache` partitions synchronously (0 µs).
+    /// 2. Fans out cold S3 misses concurrently via `spawn_blocking` (off Tokio worker threads).
+    /// 3. Streams the `FetchResponse` directly from cached `Bytes` slices using vectored `writev`
+    ///    with zero userspace payload copies and zero multi-megabyte buffer allocations.
+    #[optimize(speed)]
+    async fn handle_fetch_frame_async_vectored<S: AsyncWrite + Unpin>(
+        &self,
+        session: &mut ConnectionAuthState,
+        mut frame: Bytes,
+        headers: &mut BytesMut,
+        stream: &mut S,
+    ) -> Result<()> {
+        let header = RequestHeader::decode(&mut frame)?;
+        trace!(
+            "Received vectored Fetch request version={} corr_id={}",
+            header.api_version,
+            header.correlation_id
+        );
+
+        self.metrics.record_request();
+
+        if self.authenticator.is_sasl_required() && !session.is_authenticated() {
+            return Err(OxideMqError::Protocol(format!(
+                "Rejected unauthenticated request {:?}: SASL authentication required on this broker",
+                header.api_key
+            )));
+        }
+
+        let principal = session.principal().unwrap_or("ANONYMOUS");
+        let client_host = "*";
+        let req = FetchRequest::decode(&mut frame, header.api_version)?;
+        let fault = self.chaos.check_fault(FaultTarget::Fetch);
+        let compression = configured_fetch_compression();
+
+        struct ResolvedPartition {
+            partition_index: i32,
+            error_code: KafkaErrorCode,
+            high_watermark: i64,
+            last_stable_offset: i64,
+            batches: Vec<Bytes>,
+        }
+
+        struct ResolvedTopic {
+            topic: String,
+            partitions: Vec<ResolvedPartition>,
+        }
+
+        let mut resolved_topics: Vec<ResolvedTopic> = Vec::with_capacity(req.topics.len());
+        let mut cold_misses: Vec<(usize, usize, Arc<crate::partition::Partition>, i64, usize)> =
+            Vec::new();
+        let mut remaining_response_bytes: usize = if req.max_bytes > 0 {
+            req.max_bytes as usize
+        } else {
+            usize::MAX
+        };
+        let mut have_any_bytes = false;
+        let mut fetch_errors: u64 = 0;
+
+        for (t_idx, t) in req.topics.into_iter().enumerate() {
+            let is_topic_authorized = self.authorizer.authorize(
+                principal,
+                client_host,
+                AclResourceType::Topic,
+                &t.topic,
+                AclOperation::Read,
+            );
+            let mut parts_out = Vec::with_capacity(t.partitions.len());
+            for (p_idx, p) in t.partitions.into_iter().enumerate() {
+                if !is_topic_authorized {
+                    fetch_errors += 1;
+                    parts_out.push(ResolvedPartition {
+                        partition_index: p.partition,
+                        error_code: KafkaErrorCode::TopicAuthorizationFailed,
+                        high_watermark: -1,
+                        last_stable_offset: -1,
+                        batches: Vec::new(),
+                    });
+                    continue;
+                }
+
+                let partition = self
+                    .cluster_state
+                    .get_or_create_partition_by_name(&t.topic, p.partition);
+
+                if let Err(e) = &fault {
+                    error!(
+                        "Chaos fault injected on Fetch for {}-{}: {}",
+                        t.topic, p.partition, e
+                    );
+                    fetch_errors += 1;
+                    parts_out.push(ResolvedPartition {
+                        partition_index: p.partition,
+                        error_code: KafkaErrorCode::UnknownServer,
+                        high_watermark: partition.high_watermark(),
+                        last_stable_offset: partition.last_stable_offset(),
+                        batches: Vec::new(),
+                    });
+                    continue;
+                }
+
+                let part_budget = if have_any_bytes {
+                    (p.partition_max_bytes.max(0) as usize).min(remaining_response_bytes)
+                } else {
+                    p.partition_max_bytes.max(0) as usize
+                };
+
+                if have_any_bytes && part_budget == 0 {
+                    parts_out.push(ResolvedPartition {
+                        partition_index: p.partition,
+                        error_code: KafkaErrorCode::None,
+                        high_watermark: partition.high_watermark(),
+                        last_stable_offset: partition.last_stable_offset(),
+                        batches: Vec::new(),
+                    });
+                    continue;
+                }
+
+                if let Some(cached) = partition.try_read_records_cached(p.fetch_offset, part_budget)
+                {
+                    let batches = filter_fetch_batches(cached, req.isolation_level, &partition);
+                    let bytes_len: usize = batches.iter().map(|b| b.len()).sum();
+                    if bytes_len > 0 {
+                        have_any_bytes = true;
+                        remaining_response_bytes =
+                            remaining_response_bytes.saturating_sub(bytes_len);
+                    }
+                    parts_out.push(ResolvedPartition {
+                        partition_index: p.partition,
+                        error_code: KafkaErrorCode::None,
+                        high_watermark: partition.high_watermark(),
+                        last_stable_offset: partition.last_stable_offset(),
+                        batches,
+                    });
+                } else {
+                    // Cold S3 miss: defer to concurrent `spawn_blocking` fan-out.
+                    parts_out.push(ResolvedPartition {
+                        partition_index: p.partition,
+                        error_code: KafkaErrorCode::None,
+                        high_watermark: partition.high_watermark(),
+                        last_stable_offset: partition.last_stable_offset(),
+                        batches: Vec::new(),
+                    });
+                    cold_misses.push((t_idx, p_idx, partition, p.fetch_offset, part_budget));
+                }
+            }
+            resolved_topics.push(ResolvedTopic {
+                topic: t.topic,
+                partitions: parts_out,
+            });
+        }
+
+        // Fan out all cold S3 partition reads concurrently off Tokio worker threads.
+        if cold_misses.len() == 1 {
+            let (t_idx, p_idx, partition, fetch_offset, part_budget) =
+                cold_misses.into_iter().next().unwrap();
+            let part_clone = Arc::clone(&partition);
+            let res = tokio::task::spawn_blocking(move || {
+                part_clone.read_records(fetch_offset, part_budget)
+            })
+            .await
+            .map_err(|e| OxideMqError::Storage(format!("Cold fetch join error: {}", e)))?;
+            let rt = &mut resolved_topics[t_idx];
+            let rp = &mut rt.partitions[p_idx];
+            match res {
+                Ok(raw_batches) => {
+                    rp.batches = filter_fetch_batches(raw_batches, req.isolation_level, &partition);
+                    rp.high_watermark = partition.high_watermark();
+                    rp.last_stable_offset = partition.last_stable_offset();
+                }
+                Err(e) => {
+                    error!(
+                        "Failed to fetch records from {}-{}: {}",
+                        rt.topic, rp.partition_index, e
+                    );
+                    fetch_errors += 1;
+                    rp.error_code = KafkaErrorCode::UnknownServer;
+                }
+            }
+        } else if cold_misses.len() > 1 {
+            let mut join_set = tokio::task::JoinSet::new();
+            for (t_idx, p_idx, partition, fetch_offset, part_budget) in cold_misses {
+                let part_clone = Arc::clone(&partition);
+                join_set.spawn_blocking(move || {
+                    let res = part_clone.read_records(fetch_offset, part_budget);
+                    (t_idx, p_idx, part_clone, res)
+                });
+            }
+            while let Some(joined) = join_set.join_next().await {
+                let (t_idx, p_idx, partition, res) = joined
+                    .map_err(|e| OxideMqError::Storage(format!("Cold fetch join error: {}", e)))?;
+                let rt = &mut resolved_topics[t_idx];
+                let rp = &mut rt.partitions[p_idx];
+                match res {
+                    Ok(raw_batches) => {
+                        rp.batches =
+                            filter_fetch_batches(raw_batches, req.isolation_level, &partition);
+                        rp.high_watermark = partition.high_watermark();
+                        rp.last_stable_offset = partition.last_stable_offset();
+                    }
+                    Err(e) => {
+                        error!(
+                            "Failed to fetch records from {}-{}: {}",
+                            rt.topic, rp.partition_index, e
+                        );
+                        fetch_errors += 1;
+                        rp.error_code = KafkaErrorCode::UnknownServer;
+                    }
+                }
+            }
+        }
+
+        // Optional fetch-time recompression (only if OXIDEMQ_FETCH_COMPRESSION is configured).
+        if let Some(codec) = compression {
+            for rt in &mut resolved_topics {
+                for rp in &mut rt.partitions {
+                    if rp.batches.is_empty() {
+                        continue;
+                    }
+                    let combined = if rp.batches.len() == 1 {
+                        rp.batches[0].clone()
+                    } else {
+                        let total: usize = rp.batches.iter().map(|b| b.len()).sum();
+                        let mut buf = BytesMut::with_capacity(total);
+                        for b in &rp.batches {
+                            buf.extend_from_slice(b);
+                        }
+                        buf.freeze()
+                    };
+                    let mut tmp = FetchPartitionResponse {
+                        partition_index: rp.partition_index,
+                        error_code: rp.error_code,
+                        high_watermark: rp.high_watermark,
+                        last_stable_offset: rp.last_stable_offset,
+                        records: combined,
+                    };
+                    let _ = tmp.compress_with(codec);
+                    rp.batches = vec![tmp.records];
+                }
+            }
+        }
+
+        // Encode response framing into `headers` while referencing payload `Bytes` zero-copy.
+        headers.clear();
+        let mut segments: Vec<WriteSegment> = Vec::with_capacity(resolved_topics.len() * 16 + 4);
+        let mut total_payload_bytes: usize = 0;
+
+        let mut hdr_start = headers.len();
+        headers.put_i32(0); // Placeholder for 4-byte TCP frame length
+        ResponseHeader::new(header.correlation_id).encode(headers);
+        if header.api_version >= 1 {
+            headers.put_i32(0); // throttle_time_ms
+        }
+        if header.api_version >= 7 {
+            headers.put_i16(KafkaErrorCode::None.code());
+            headers.put_i32(0); // session_id
+        }
+        headers.put_i32(resolved_topics.len() as i32);
+
+        for rt in resolved_topics {
+            KafkaEncoder::write_string(headers, Some(&rt.topic));
+            headers.put_i32(rt.partitions.len() as i32);
+            for rp in rt.partitions {
+                headers.put_i32(rp.partition_index);
+                headers.put_i16(rp.error_code.code());
+                headers.put_i64(rp.high_watermark);
+                if header.api_version >= 4 {
+                    headers.put_i64(rp.last_stable_offset);
+                    headers.put_i64(0); // log_start_offset
+                    headers.put_i32(-1); // aborted_transactions
+                }
+                let rec_len: usize = rp.batches.iter().map(|b| b.len()).sum();
+                headers.put_i32(rec_len as i32);
+
+                if rec_len > 0 {
+                    let hdr_end = headers.len();
+                    if hdr_end > hdr_start {
+                        segments.push(WriteSegment::Header(hdr_start..hdr_end));
+                    }
+                    for b in rp.batches {
+                        if !b.is_empty() {
+                            total_payload_bytes += b.len();
+                            segments.push(WriteSegment::Payload(b));
+                        }
+                    }
+                    hdr_start = headers.len();
+                }
+            }
+        }
+
+        if headers.len() > hdr_start {
+            segments.push(WriteSegment::Header(hdr_start..headers.len()));
+        }
+
+        let frame_len = (headers.len() - 4 + total_payload_bytes) as i32;
+        headers[0..4].copy_from_slice(&frame_len.to_be_bytes());
+
+        self.metrics
+            .record_fetch(total_payload_bytes as u64, fetch_errors);
+
+        write_all_vectored(stream, headers, &segments).await?;
+        stream.flush().await?;
+        Ok(())
+    }
+
     /// Async dispatch for JoinGroup (11) and SyncGroup (14) over live TCP connections so
     /// multi-member consumer groups can synchronize rebalances without blocking Tokio workers.
     async fn handle_group_coord_frame_async(
@@ -2268,20 +2688,38 @@ impl BrokerEngine {
             let frame = read_buf.split_to(frame_len).freeze();
 
             write_buf.clear();
-            let is_async_group_coord =
-                frame.len() >= 2 && matches!(i16::from_be_bytes([frame[0], frame[1]]), 11 | 14);
-            let res = if is_async_group_coord {
-                self.handle_group_coord_frame_async(&mut session, frame, &mut write_buf)
-                    .await
+            let api_key_raw = if frame.len() >= 2 {
+                i16::from_be_bytes([frame[0], frame[1]])
             } else {
-                self.handle_connection_frame_into(&mut session, frame, &mut write_buf)
+                -1
             };
-            if let Err(e) = res {
-                error!("Error handling Kafka frame: {:?}", e);
-                return Err(e);
+            if api_key_raw == 1 {
+                if let Err(e) = self
+                    .handle_fetch_frame_async_vectored(
+                        &mut session,
+                        frame,
+                        &mut write_buf,
+                        &mut stream,
+                    )
+                    .await
+                {
+                    error!("Error handling Fetch frame: {:?}", e);
+                    return Err(e);
+                }
+            } else {
+                let res = if matches!(api_key_raw, 11 | 14) {
+                    self.handle_group_coord_frame_async(&mut session, frame, &mut write_buf)
+                        .await
+                } else {
+                    self.handle_connection_frame_into(&mut session, frame, &mut write_buf)
+                };
+                if let Err(e) = res {
+                    error!("Error handling Kafka frame: {:?}", e);
+                    return Err(e);
+                }
+                stream.write_all(&write_buf).await?;
+                stream.flush().await?;
             }
-            stream.write_all(&write_buf).await?;
-            stream.flush().await?;
 
             // Drop oversized one-off slabs once drained so idle connections never hoard megabytes.
             if read_buf.is_empty() && read_buf.capacity() > MAX_RETAINED_READ_BUF_CAP {

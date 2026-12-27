@@ -187,6 +187,18 @@ impl Partition {
         self.stream.fetch(fetch_offset, max_bytes)
     }
 
+    /// Non-blocking cache-only fetch from Tier 1 `LogCache` or Tier 2 `BlockCache`.
+    /// Returns `None` if a cold S3 `GetObject` is required.
+    #[inline]
+    #[optimize(speed)]
+    pub fn try_read_records_cached(
+        &self,
+        fetch_offset: i64,
+        max_bytes: usize,
+    ) -> Option<Vec<(i64, Bytes)>> {
+        self.stream.try_fetch_cached(fetch_offset, max_bytes)
+    }
+
     pub fn high_watermark(&self) -> i64 {
         self.stream.next_offset()
     }

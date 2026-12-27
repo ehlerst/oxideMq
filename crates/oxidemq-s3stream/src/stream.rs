@@ -7,6 +7,7 @@ use bytes::Bytes;
 use oxidemq_core::error::{OxideMqError, Result};
 use oxidemq_wal::WalEngine;
 use parking_lot::{Mutex, RwLock};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
@@ -36,6 +37,7 @@ pub struct S3Stream {
     pub(crate) s3_objects: Arc<RwLock<Vec<S3ObjectMeta>>>,
     upload_lock: Mutex<()>,
     pub(crate) compact_lock: Mutex<()>,
+    in_flight_prefetch: Arc<Mutex<HashSet<String>>>,
 }
 
 impl S3Stream {
@@ -91,6 +93,7 @@ impl S3Stream {
             s3_objects: Arc::new(RwLock::new(Vec::new())),
             upload_lock: Mutex::new(()),
             compact_lock: Mutex::new(()),
+            in_flight_prefetch: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -144,17 +147,109 @@ impl S3Stream {
         self.append_with_count(payload, 1)
     }
 
-    /// Fetches records from the stream starting at `start_offset` up to `max_bytes`.
-    /// 1. Tries Tier 1 LogCache (< 200 µs fast path).
-    /// 2. If missed, tries Tier 2 BlockCache.
-    /// 3. If missed, fetches object from S3 / ObjectStorage and populates BlockCache.
+    /// Fetches pre-verified, zero-copy blocks for an S3 object (from Tier 2 `BlockCache` on hit,
+    /// or downloaded + hardware-CRC32C-verified once from S3 on miss).
     #[optimize(speed)]
-    pub fn fetch(&self, start_offset: i64, max_bytes: usize) -> Result<Vec<(i64, Bytes)>> {
+    fn fetch_object_blocks(&self, key: &str) -> Result<Arc<Vec<S3DataBlock>>> {
+        let obj_cache_key = BlockKey::new(key, self.stream_id, -1);
+        if let Some(cached) = self.block_cache.get_blocks(&obj_cache_key) {
+            return Ok(cached);
+        }
+
+        let raw_obj = self.storage.get_object(key)?;
+        let decoded = S3ObjectCodec::decode_all_bytes(raw_obj)?;
+        let stream_blocks: Vec<S3DataBlock> = decoded
+            .into_iter()
+            .filter(|b| b.stream_id == self.stream_id)
+            .collect();
+        if stream_blocks.is_empty() {
+            return Err(OxideMqError::Storage(format!(
+                "Block not found in S3 object {}",
+                key
+            )));
+        }
+        let arc = Arc::new(stream_blocks);
+        self.block_cache.put_blocks(obj_cache_key, Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    /// Asynchronously prefetches the next sequential S3 object into Tier 2 `BlockCache`
+    /// without blocking the caller or duplicating in-flight downloads.
+    fn maybe_prefetch_object(&self, key: String) {
+        let obj_cache_key = BlockKey::new(&key, self.stream_id, -1);
+        if self.block_cache.contains(&obj_cache_key) {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        {
+            let mut in_flight = self.in_flight_prefetch.lock();
+            if !in_flight.insert(key.clone()) {
+                return;
+            }
+        }
+        let storage = Arc::clone(&self.storage);
+        let block_cache = Arc::clone(&self.block_cache);
+        let in_flight = Arc::clone(&self.in_flight_prefetch);
+        let stream_id = self.stream_id;
+
+        handle.spawn_blocking(move || {
+            let res = storage
+                .get_object(&key)
+                .and_then(S3ObjectCodec::decode_all_bytes);
+            if let Ok(decoded) = res {
+                let stream_blocks: Vec<S3DataBlock> = decoded
+                    .into_iter()
+                    .filter(|b| b.stream_id == stream_id)
+                    .collect();
+                if !stream_blocks.is_empty() {
+                    block_cache.put_blocks(obj_cache_key, Arc::new(stream_blocks));
+                }
+            }
+            in_flight.lock().remove(&key);
+        });
+    }
+
+    /// Extracts zero-copy block slices matching `start_offset` up to `max_bytes` using O(log N)
+    /// binary search over a pre-verified `S3DataBlock` table.
+    #[inline]
+    #[optimize(speed)]
+    fn collect_matching_blocks(
+        blocks: &[S3DataBlock],
+        start_offset: i64,
+        max_bytes: usize,
+        results: &mut Vec<(i64, Bytes)>,
+        total_bytes: &mut usize,
+    ) -> bool {
+        let first = blocks.partition_point(|b| b.end_offset < start_offset);
+        for b in &blocks[first..] {
+            if !results.is_empty() && total_bytes.saturating_add(b.data.len()) > max_bytes {
+                return true;
+            }
+            *total_bytes += b.data.len();
+            results.push((b.start_offset, b.data.clone()));
+            if *total_bytes >= max_bytes {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Fast synchronous non-blocking fetch from Tier 1 `LogCache` or Tier 2 `BlockCache`.
+    /// Returns `Some(records)` on a full cache hit (or empty range) and `None` if an S3 `GetObject`
+    /// is required so async callers can fan out cold S3 downloads concurrently off Tokio workers.
+    #[optimize(speed)]
+    pub fn try_fetch_cached(
+        &self,
+        start_offset: i64,
+        max_bytes: usize,
+    ) -> Option<Vec<(i64, Bytes)>> {
         let current_start = self.start_offset.load(Ordering::Relaxed);
         let next_off = self.next_offset.load(Ordering::Relaxed);
 
         if start_offset < current_start || start_offset >= next_off {
-            return Ok(Vec::new());
+            return Some(Vec::new());
         }
 
         // Fast path 1: Tier 1 LogCache
@@ -162,76 +257,99 @@ impl S3Stream {
             self.log_cache
                 .read_range(self.stream_id, start_offset, max_bytes)
         {
-            return Ok(cached_records);
+            return Some(cached_records);
         }
 
-        // Path 2 & 3: Historical read from S3 / BlockCache (supports both single-block and compacted multi-block objects)
-        let matching_metas: Vec<S3ObjectMeta> = {
+        // Fast path 2: Tier 2 BlockCache (O(log M) object lookup + O(log N) block binary search)
+        let s3_objs = self.s3_objects.read();
+        let first_idx = s3_objs.partition_point(|m| m.end_offset < start_offset);
+        if first_idx >= s3_objs.len() {
+            return Some(Vec::new());
+        }
+
+        let mut results: Vec<(i64, Bytes)> = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut last_idx_used = first_idx;
+
+        for (rel_idx, meta) in s3_objs[first_idx..].iter().enumerate() {
+            let abs_idx = first_idx + rel_idx;
+            if meta.start_offset > start_offset && !results.is_empty() && total_bytes >= max_bytes {
+                break;
+            }
+            let obj_cache_key = BlockKey::new(&meta.key, self.stream_id, -1);
+            let blocks = self.block_cache.get_blocks(&obj_cache_key)?;
+            last_idx_used = abs_idx;
+            if Self::collect_matching_blocks(
+                &blocks,
+                start_offset,
+                max_bytes,
+                &mut results,
+                &mut total_bytes,
+            ) {
+                break;
+            }
+        }
+
+        let next_prefetch = s3_objs.get(last_idx_used + 1).map(|m| m.key.clone());
+        drop(s3_objs);
+
+        if let Some(next_key) = next_prefetch {
+            self.maybe_prefetch_object(next_key);
+        }
+
+        Some(results)
+    }
+
+    /// Fetches records from the stream starting at `start_offset` up to `max_bytes`.
+    /// 1. Tries Tier 1 LogCache (< 200 µs fast path).
+    /// 2. If missed, tries Tier 2 BlockCache (O(log N) pre-verified zero-copy blocks).
+    /// 3. If missed, fetches object from S3 / ObjectStorage, verifies CRC32C once, populates BlockCache,
+    ///    and asynchronously prefetches the next sequential S3 object.
+    #[optimize(speed)]
+    pub fn fetch(&self, start_offset: i64, max_bytes: usize) -> Result<Vec<(i64, Bytes)>> {
+        if let Some(cached) = self.try_fetch_cached(start_offset, max_bytes) {
+            return Ok(cached);
+        }
+
+        let (matching_keys, next_after_all): (Vec<(i64, String)>, Option<String>) = {
             let s3_objs = self.s3_objects.read();
-            s3_objs
-                .iter()
-                .filter(|m| m.end_offset >= start_offset)
-                .cloned()
-                .collect()
+            let first_idx = s3_objs.partition_point(|m| m.end_offset < start_offset);
+            let mut keys = Vec::new();
+            let mut approx_bytes = 0usize;
+            let mut last_idx = first_idx;
+            for (rel_idx, m) in s3_objs[first_idx..].iter().enumerate() {
+                last_idx = first_idx + rel_idx;
+                keys.push((m.start_offset, m.key.clone()));
+                approx_bytes = approx_bytes.saturating_add(m.size_bytes.max(1));
+                if approx_bytes >= max_bytes && m.end_offset >= start_offset {
+                    break;
+                }
+            }
+            let next_key = s3_objs.get(last_idx + 1).map(|m| m.key.clone());
+            (keys, next_key)
         };
 
         let mut results: Vec<(i64, Bytes)> = Vec::new();
         let mut total_bytes = 0usize;
 
-        for meta in matching_metas {
-            if meta.start_offset > start_offset && !results.is_empty() && total_bytes >= max_bytes {
+        for (meta_start, key) in &matching_keys {
+            if *meta_start > start_offset && !results.is_empty() && total_bytes >= max_bytes {
                 break;
             }
-            if !meta.key.contains(".compacted.") {
-                let block_key = BlockKey::new(&meta.key, self.stream_id, meta.start_offset);
-                let block_data = if let Some(cached_bytes) = self.block_cache.get(&block_key) {
-                    cached_bytes
-                } else {
-                    let raw_obj = self.storage.get_object(&meta.key)?;
-                    let decoded_blocks = S3ObjectCodec::decode_all(&raw_obj)?;
-
-                    let mut found_data = None;
-                    for b in decoded_blocks {
-                        let key = BlockKey::new(&meta.key, b.stream_id, b.start_offset);
-                        self.block_cache.put(key, b.data.clone());
-                        if b.stream_id == self.stream_id && b.start_offset == meta.start_offset {
-                            found_data = Some(b.data);
-                        }
-                    }
-
-                    found_data.ok_or_else(|| {
-                        OxideMqError::Storage(format!("Block not found in S3 object {}", meta.key))
-                    })?
-                };
-
-                total_bytes += block_data.len();
-                results.push((meta.start_offset, block_data));
-            } else {
-                // Multi-block compacted S3 object: cache raw object bytes in BlockCache under sentinel offset -1
-                let obj_cache_key = BlockKey::new(&meta.key, self.stream_id, -1);
-                let raw_obj = if let Some(cached_raw) = self.block_cache.get(&obj_cache_key) {
-                    cached_raw
-                } else {
-                    let fetched = self.storage.get_object(&meta.key)?;
-                    self.block_cache.put(obj_cache_key, fetched.clone());
-                    fetched
-                };
-
-                let decoded_blocks = S3ObjectCodec::decode_all(&raw_obj)?;
-                for b in decoded_blocks {
-                    if b.stream_id == self.stream_id && b.end_offset >= start_offset {
-                        total_bytes += b.data.len();
-                        results.push((b.start_offset, b.data));
-                        if total_bytes >= max_bytes {
-                            return Ok(results);
-                        }
-                    }
-                }
-            }
-
-            if total_bytes >= max_bytes {
+            let blocks = self.fetch_object_blocks(key)?;
+            if Self::collect_matching_blocks(
+                &blocks,
+                start_offset,
+                max_bytes,
+                &mut results,
+                &mut total_bytes,
+            ) {
                 break;
             }
+        }
+
+        if let Some(next_key) = next_after_all {
+            self.maybe_prefetch_object(next_key);
         }
 
         Ok(results)
