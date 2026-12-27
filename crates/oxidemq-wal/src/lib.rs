@@ -17,6 +17,7 @@ pub use segment::{WalSegment, WAL_FILE_EXTENSION};
 
 use bytes::Bytes;
 use oxidemq_core::error::Result;
+use std::collections::HashMap;
 
 /// A trait defining Write-Ahead Log operations.
 pub trait WalEngine: Send + Sync {
@@ -44,4 +45,30 @@ pub trait WalEngine: Send + Sync {
 
     /// Trims stream records that have been confirmed uploaded to object storage up to `up_to_offset`.
     fn trim(&self, stream_id: u64, up_to_offset: i64) -> Result<()>;
+
+    /// Reads all durable WAL records in chronological sequence order (used during crash recovery).
+    fn read_all_records(&self) -> Result<Vec<WalRecord>> {
+        Ok(Vec::new())
+    }
+
+    /// Reads durable WAL records for a single stream starting at `start_offset` up to `max_bytes`
+    /// (used as a durability fallback if `LogCache` evicts records before S3 upload completes).
+    fn read_stream(
+        &self,
+        _stream_id: u64,
+        _start_offset: i64,
+        _max_bytes: usize,
+    ) -> Result<Vec<WalRecord>> {
+        Ok(Vec::new())
+    }
+
+    /// Safely deletes closed WAL segment files whose records are 100% confirmed uploaded to S3
+    /// according to `stream_uploaded_offsets` (`stream_id -> next_unuploaded_offset`).
+    /// Returns the number of WAL segment files deleted from disk.
+    fn purge_uploaded_segments(
+        &self,
+        _stream_uploaded_offsets: &HashMap<u64, i64>,
+    ) -> Result<usize> {
+        Ok(0)
+    }
 }

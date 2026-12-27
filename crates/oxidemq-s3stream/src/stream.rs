@@ -25,6 +25,9 @@ pub struct S3Stream {
     pub(crate) stream_id: u64,
     pub(crate) start_offset: AtomicI64,
     pub(crate) next_offset: AtomicI64,
+    /// High watermark of records that have finished BOTH WAL commit and `LogCache` insertion.
+    /// Prevents `flush_to_s3` from racing ahead of an in-flight WAL write.
+    pub(crate) cached_hw: AtomicI64,
     pub(crate) uploaded_offset: AtomicI64,
     pub(crate) wal: Arc<dyn WalEngine>,
     pub(crate) storage: Arc<dyn ObjectStorage>,
@@ -32,6 +35,7 @@ pub struct S3Stream {
     pub(crate) block_cache: Arc<BlockCache>,
     pub(crate) s3_objects: Arc<RwLock<Vec<S3ObjectMeta>>>,
     upload_lock: Mutex<()>,
+    pub(crate) compact_lock: Mutex<()>,
 }
 
 impl S3Stream {
@@ -78,6 +82,7 @@ impl S3Stream {
             stream_id,
             start_offset: AtomicI64::new(start_offset),
             next_offset: AtomicI64::new(start_offset),
+            cached_hw: AtomicI64::new(start_offset),
             uploaded_offset: AtomicI64::new(start_offset),
             wal,
             storage,
@@ -85,20 +90,22 @@ impl S3Stream {
             block_cache,
             s3_objects: Arc::new(RwLock::new(Vec::new())),
             upload_lock: Mutex::new(()),
+            compact_lock: Mutex::new(()),
         }
     }
 
     /// Appends a payload to the stream, advancing the watermark by `record_count`.
     #[optimize(speed)]
     pub fn append_with_count(&self, payload: Bytes, record_count: i64) -> Result<i64> {
-        let offset = self.reserve_offset(record_count);
+        let count = record_count.max(1);
+        let offset = self.reserve_offset(count);
 
         // Durability: zero-copy write to WAL
         self.wal
             .append_bytes(self.stream_id, offset, payload.clone())?;
 
         // Caching: store in Tier 1 LogCache for zero-latency tailing reads
-        self.cache_record(offset, payload);
+        self.cache_record_with_count(offset, payload, count);
 
         Ok(offset)
     }
@@ -115,7 +122,18 @@ impl S3Stream {
     #[inline]
     #[optimize(speed)]
     pub fn cache_record(&self, offset: i64, payload: Bytes) {
+        let count = batch_record_count(&payload);
+        self.cache_record_with_count(offset, payload, count);
+    }
+
+    /// Inserts a WAL-committed payload with an explicit record count into Tier 1 `LogCache`
+    /// and advances `cached_hw` so the background S3 uploader can safely flush up to this offset.
+    #[inline]
+    #[optimize(speed)]
+    pub fn cache_record_with_count(&self, offset: i64, payload: Bytes, record_count: i64) {
+        let end_next = offset.saturating_add(record_count.max(1));
         self.log_cache.put(self.stream_id, offset, payload);
+        self.cached_hw.fetch_max(end_next, Ordering::Release);
     }
 
     /// Appends a payload to the stream.
@@ -147,17 +165,28 @@ impl S3Stream {
             return Ok(cached_records);
         }
 
-        // Path 2 & 3: Historical read from S3 / BlockCache
-        let s3_objs = self.s3_objects.read();
-        for meta in s3_objs.iter() {
-            if start_offset >= meta.start_offset && start_offset <= meta.end_offset {
-                let block_key = BlockKey::new(&meta.key, self.stream_id, meta.start_offset);
+        // Path 2 & 3: Historical read from S3 / BlockCache (supports both single-block and compacted multi-block objects)
+        let matching_metas: Vec<S3ObjectMeta> = {
+            let s3_objs = self.s3_objects.read();
+            s3_objs
+                .iter()
+                .filter(|m| m.end_offset >= start_offset)
+                .cloned()
+                .collect()
+        };
 
-                // Check Tier 2 BlockCache
+        let mut results: Vec<(i64, Bytes)> = Vec::new();
+        let mut total_bytes = 0usize;
+
+        for meta in matching_metas {
+            if meta.start_offset > start_offset && !results.is_empty() && total_bytes >= max_bytes {
+                break;
+            }
+            if !meta.key.contains(".compacted.") {
+                let block_key = BlockKey::new(&meta.key, self.stream_id, meta.start_offset);
                 let block_data = if let Some(cached_bytes) = self.block_cache.get(&block_key) {
                     cached_bytes
                 } else {
-                    // Fetch from ObjectStorage (S3)
                     let raw_obj = self.storage.get_object(&meta.key)?;
                     let decoded_blocks = S3ObjectCodec::decode_all(&raw_obj)?;
 
@@ -175,11 +204,37 @@ impl S3Stream {
                     })?
                 };
 
-                return Ok(vec![(meta.start_offset, block_data)]);
+                total_bytes += block_data.len();
+                results.push((meta.start_offset, block_data));
+            } else {
+                // Multi-block compacted S3 object: cache raw object bytes in BlockCache under sentinel offset -1
+                let obj_cache_key = BlockKey::new(&meta.key, self.stream_id, -1);
+                let raw_obj = if let Some(cached_raw) = self.block_cache.get(&obj_cache_key) {
+                    cached_raw
+                } else {
+                    let fetched = self.storage.get_object(&meta.key)?;
+                    self.block_cache.put(obj_cache_key, fetched.clone());
+                    fetched
+                };
+
+                let decoded_blocks = S3ObjectCodec::decode_all(&raw_obj)?;
+                for b in decoded_blocks {
+                    if b.stream_id == self.stream_id && b.end_offset >= start_offset {
+                        total_bytes += b.data.len();
+                        results.push((b.start_offset, b.data));
+                        if total_bytes >= max_bytes {
+                            return Ok(results);
+                        }
+                    }
+                }
+            }
+
+            if total_bytes >= max_bytes {
+                break;
             }
         }
 
-        Ok(Vec::new())
+        Ok(results)
     }
 
     /// Uploads an accumulated batch of stream records to S3, creating an immutable S3 Data Object.
@@ -238,25 +293,64 @@ impl S3Stream {
         self.uploaded_offset.load(Ordering::Acquire)
     }
 
-    /// Flushes unflushed records from Tier 1 LogCache into an immutable S3 object and trims WAL.
+    /// Flushes unflushed records from Tier 1 LogCache (falling back to durable WAL segments if
+    /// `LogCache` evicted entries before upload) into an immutable S3 object and trims WAL.
     pub fn flush_to_s3(&self, max_bytes: usize) -> Result<Option<(String, usize)>> {
         let _guard = self.upload_lock.lock();
         let uploaded = self.uploaded_offset.load(Ordering::Acquire);
-        let hw = self.next_offset.load(Ordering::Acquire);
+        let hw = self.cached_hw.load(Ordering::Acquire);
         if hw <= uploaded {
             return Ok(None);
         }
 
-        let (entries, next_cached) =
+        let (mut entries, mut next_cached) =
             self.log_cache
                 .read_from_with_next(self.stream_id, uploaded, max_bytes);
-        if entries.is_empty() {
-            self.uploaded_offset.store(hw, Ordering::Release);
-            return Ok(None);
+
+        // Durability fallback: if LogCache evicted records at `uploaded` before S3 upload
+        // reached them, read the missing contiguous run straight from the durable WAL so
+        // zero committed records are ever skipped.
+        let mut from_wal = false;
+        if entries.is_empty() || entries[0].0 > uploaded {
+            let wal_records = self.wal.read_stream(
+                self.stream_id,
+                uploaded,
+                max_bytes.saturating_add(64 * 1024),
+            )?;
+            let mut recovered = Vec::new();
+            let mut next_after_wal = None;
+            let mut acc_bytes = 0usize;
+            for rec in wal_records {
+                if rec.offset < uploaded || rec.offset >= hw {
+                    continue;
+                }
+                if !recovered.is_empty() && acc_bytes + rec.payload.len() > max_bytes {
+                    next_after_wal = Some(rec.offset);
+                    break;
+                }
+                acc_bytes += rec.payload.len();
+                recovered.push((rec.offset, rec.payload));
+            }
+            if recovered.is_empty() {
+                return Ok(None);
+            }
+            entries = recovered;
+            next_cached = next_after_wal;
+            from_wal = true;
         }
 
         let start_off = entries[0].0;
-        let next_uploaded = next_cached.unwrap_or(hw).max(start_off + 1);
+        let next_uploaded = if let Some(nc) = next_cached {
+            nc.max(start_off + 1)
+        } else if from_wal {
+            let (last_off, last_payload) = entries.last().unwrap();
+            last_off
+                .saturating_add(batch_record_count(last_payload))
+                .min(hw)
+                .max(start_off + 1)
+        } else {
+            hw.max(start_off + 1)
+        };
         let end_off = (next_uploaded - 1).max(start_off);
         let mut total_bytes = 0usize;
         let mut records = Vec::with_capacity(entries.len());
@@ -275,6 +369,114 @@ impl S3Stream {
     pub fn s3_object_count(&self) -> usize {
         self.s3_objects.read().len()
     }
+
+    /// Replays a WAL-recovered record into Tier 1 `LogCache` and advances `next_offset`
+    /// without re-writing the record to the WAL.
+    pub fn replay_record(&self, offset: i64, payload: Bytes, record_count: i64) {
+        let end_next = offset.saturating_add(record_count.max(1));
+        self.log_cache.put(self.stream_id, offset, payload);
+        self.next_offset.fetch_max(end_next, Ordering::AcqRel);
+        self.cached_hw.fetch_max(end_next, Ordering::Release);
+    }
+
+    /// Discovers existing immutable S3 data objects for this stream via `list_objects`
+    /// and reconstructs `s3_objects`, `uploaded_offset`, and `next_offset` without
+    /// downloading object payloads during startup.
+    pub fn recover_from_s3(&self) -> Result<usize> {
+        let prefix = format!("streams/{}/", self.stream_id);
+        let keys = self.storage.list_objects(&prefix)?;
+        if keys.is_empty() {
+            return Ok(0);
+        }
+
+        let mut parsed: Vec<(i64, i64, bool, String)> = Vec::new();
+        for key in keys {
+            if let Some((start_off, end_off, is_compacted)) = parse_s3_object_key(&key) {
+                parsed.push((start_off, end_off, is_compacted, key));
+            }
+        }
+        if parsed.is_empty() {
+            return Ok(0);
+        }
+
+        // Prefer wider ranges and compacted objects first when deduplicating overlaps
+        // (e.g. if a crash occurred between PutObject(compacted) and DeleteObjects(old)).
+        parsed.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
+        });
+
+        let mut metas: Vec<S3ObjectMeta> = Vec::with_capacity(parsed.len());
+        let mut covered_end: Option<i64> = None;
+        let mut max_end: i64 = -1;
+
+        for (start_off, end_off, is_compacted, key) in parsed {
+            if let Some(cov) = covered_end {
+                if end_off <= cov {
+                    continue;
+                }
+            }
+            covered_end = Some(covered_end.map_or(end_off, |c| c.max(end_off)));
+            if end_off > max_end {
+                max_end = end_off;
+            }
+            metas.push(S3ObjectMeta {
+                key,
+                start_offset: start_off,
+                end_offset: end_off,
+                record_count: (end_off - start_off + 1).max(1) as u32,
+                // Compacted objects are marked at max size so they are not re-compacted unnecessarily;
+                // regular .data objects remain eligible for compaction.
+                size_bytes: if is_compacted { usize::MAX } else { 0 },
+            });
+        }
+
+        let recovered_count = metas.len();
+        {
+            let mut s3_objs = self.s3_objects.write();
+            *s3_objs = metas;
+        }
+
+        if max_end >= 0 {
+            let next_off = max_end.saturating_add(1);
+            self.uploaded_offset.fetch_max(next_off, Ordering::AcqRel);
+            self.cached_hw.fetch_max(next_off, Ordering::AcqRel);
+            self.next_offset.fetch_max(next_off, Ordering::AcqRel);
+        }
+
+        Ok(recovered_count)
+    }
+}
+
+/// Extracts the record count of a Kafka RecordBatch v2 payload (`last_offset_delta + 1`),
+/// defaulting to 1 for raw/non-v2 payloads.
+fn batch_record_count(payload: &[u8]) -> i64 {
+    if payload.len() >= 27 && payload[16] == 2 {
+        let delta = i32::from_be_bytes([payload[23], payload[24], payload[25], payload[26]]);
+        (delta as i64).max(0) + 1
+    } else {
+        1
+    }
+}
+
+/// Parses an S3Stream object key (`streams/{id}/{start:020}_{end:020}[.compacted].data`)
+/// into `(start_offset, end_offset, is_compacted)`.
+pub(crate) fn parse_s3_object_key(key: &str) -> Option<(i64, i64, bool)> {
+    let filename = key.rsplit('/').next()?;
+    let (stem, is_compacted) = if let Some(s) = filename.strip_suffix(".compacted.data") {
+        (s, true)
+    } else {
+        let s = filename.strip_suffix(".data")?;
+        (s, false)
+    };
+    let (start_str, end_str) = stem.split_once('_')?;
+    let start_off = start_str.parse::<i64>().ok()?;
+    let end_off = end_str.parse::<i64>().ok()?;
+    if end_off < start_off {
+        return None;
+    }
+    Some((start_off, end_off, is_compacted))
 }
 
 impl S3StreamStorage for S3Stream {
@@ -454,5 +656,76 @@ mod tests {
         // Second flush with no new records is a no-op
         assert!(stream.flush_to_s3(1024 * 1024).unwrap().is_none());
         assert_eq!(storage.put_count(), 1);
+    }
+
+    #[test]
+    fn test_s3_stream_compacted_fetch_and_recovery_dedup() {
+        use crate::compactor::StreamCompactor;
+
+        let wal = Arc::new(MemoryWal::new());
+        let storage = Arc::new(MemoryObjectStorage::new());
+        let log_cache = Arc::new(LogCache::new(1024 * 1024));
+        let block_cache = Arc::new(BlockCache::new(1024 * 1024));
+
+        let stream = S3Stream::new(
+            500,
+            0,
+            Arc::clone(&wal) as Arc<dyn WalEngine>,
+            Arc::clone(&storage) as Arc<dyn ObjectStorage>,
+            log_cache,
+            block_cache,
+        );
+
+        stream
+            .upload_batch(0, 4, vec![Bytes::from_static(b"chunk-0-to-4")])
+            .unwrap();
+        stream
+            .upload_batch(5, 9, vec![Bytes::from_static(b"chunk-5-to-9")])
+            .unwrap();
+        stream.next_offset.store(10, Ordering::Release);
+
+        // Compact into single multi-block .compacted.data object
+        let compactor =
+            StreamCompactor::new(Arc::clone(&storage) as Arc<dyn ObjectStorage>, 64 * 1024);
+        compactor.compact_stream(&stream).unwrap().unwrap();
+        assert_eq!(stream.s3_object_count(), 1);
+
+        // Fetch starting at offset 0 returns BOTH blocks in order
+        let all = stream.fetch(0, 1024).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].0, 0);
+        assert_eq!(all[0].1.as_ref(), b"chunk-0-to-4");
+        assert_eq!(all[1].0, 5);
+        assert_eq!(all[1].1.as_ref(), b"chunk-5-to-9");
+
+        // Fetch starting at offset 5 returns only the second block (hitting BlockCache!)
+        let gets_before = storage.get_count();
+        let tail = stream.fetch(5, 1024).unwrap();
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].0, 5);
+        assert_eq!(tail[0].1.as_ref(), b"chunk-5-to-9");
+        assert_eq!(storage.get_count(), gets_before);
+
+        // Simulate crash leaving a stale uncompacted object alongside the compacted object
+        let stale_key = "streams/500/00000000000000000000_00000000000000000004.data";
+        storage
+            .put_object(stale_key, Bytes::from_static(b"stale"))
+            .unwrap();
+
+        // Fresh stream recovers and deduplicates the superseded uncompacted range
+        let recovered = S3Stream::new(
+            500,
+            0,
+            wal,
+            Arc::clone(&storage) as Arc<dyn ObjectStorage>,
+            Arc::new(LogCache::new(1024 * 1024)),
+            Arc::new(BlockCache::new(1024 * 1024)),
+        );
+        assert_eq!(recovered.recover_from_s3().unwrap(), 1);
+        assert_eq!(recovered.uploaded_offset(), 10);
+        assert_eq!(recovered.next_offset(), 10);
+        let post_recovery = recovered.fetch(5, 1024).unwrap();
+        assert_eq!(post_recovery.len(), 1);
+        assert_eq!(post_recovery[0].1.as_ref(), b"chunk-5-to-9");
     }
 }

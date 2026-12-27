@@ -1134,6 +1134,22 @@ fn encode_otlp_metrics_payload(
         snap.s3_upload_errors_total,
     ));
     metric_list.push(OtlpMetric::counter_u64(
+        "oxidemq.s3.compactions",
+        "Total S3Stream compaction merges completed",
+        "",
+        start_time_unix_nano,
+        &now_nanos,
+        snap.s3_compactions_total,
+    ));
+    metric_list.push(OtlpMetric::counter_u64(
+        "oxidemq.wal.segments_purged",
+        "Total obsolete closed WAL segment files purged from disk",
+        "",
+        start_time_unix_nano,
+        &now_nanos,
+        snap.wal_segments_purged_total,
+    ));
+    metric_list.push(OtlpMetric::counter_u64(
         "oxidemq.cache.log_hits",
         "Total Tier 1 LogCache read hits",
         "",

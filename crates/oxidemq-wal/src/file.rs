@@ -6,6 +6,8 @@ use bytes::Bytes;
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use oxidemq_core::config::WalConfig;
 use oxidemq_core::error::{OxideMqError, Result};
+use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::fs;
 use std::io::IoSlice;
 use std::path::{Path, PathBuf};
@@ -14,6 +16,16 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use tracing::{error, info};
+
+/// Metadata summary of a closed (immutable) WAL segment used to determine when
+/// all records in that segment have been safely uploaded to object storage.
+#[derive(Debug, Clone)]
+struct SealedSegmentMeta {
+    base_seq: u64,
+    path: PathBuf,
+    /// Maximum logical record offset stored in this segment for each stream_id.
+    max_stream_offsets: HashMap<u64, i64>,
+}
 
 enum WalMessage {
     Append {
@@ -41,6 +53,7 @@ enum WalMessage {
 pub struct FileWal {
     dir: PathBuf,
     next_seq: Arc<AtomicU64>,
+    sealed_segments: Arc<Mutex<Vec<SealedSegmentMeta>>>,
     tx: Sender<WalMessage>,
     worker_handle: Option<thread::JoinHandle<()>>,
 }
@@ -50,6 +63,12 @@ impl FileWal {
     pub fn next_seq(&self) -> u64 {
         self.next_seq.load(Ordering::SeqCst)
     }
+
+    /// Returns the directory path storing WAL segment files.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// Opens or initializes a `FileWal` in the specified directory using the given configuration.
     /// Performs crash-recovery before accepting append requests.
     pub fn open(config: WalConfig) -> Result<Self> {
@@ -61,13 +80,16 @@ impl FileWal {
         let start_seq = report.highest_seq + 1;
         let next_seq = Arc::new(AtomicU64::new(start_seq));
 
-        // Step 2: Open active segment
-        let active_segment = Self::init_active_segment(&dir, start_seq)?;
+        // Step 2: Open active segment & index any existing closed segments for safe pruning
+        let (active_segment, existing_sealed, active_offsets) =
+            Self::init_segments(&dir, start_seq)?;
+        let sealed_segments = Arc::new(Mutex::new(existing_sealed));
 
         // Step 3: Launch Group Commit worker thread
         let (tx, rx) = unbounded();
         let worker_dir = dir.clone();
         let worker_next_seq = Arc::clone(&next_seq);
+        let worker_sealed = Arc::clone(&sealed_segments);
 
         let handle = thread::Builder::new()
             .name("wal-group-commit".to_string())
@@ -76,6 +98,8 @@ impl FileWal {
                     worker_dir,
                     config,
                     active_segment,
+                    active_offsets,
+                    worker_sealed,
                     worker_next_seq,
                     rx,
                 );
@@ -85,38 +109,81 @@ impl FileWal {
         Ok(Self {
             dir,
             next_seq,
+            sealed_segments,
             tx,
             worker_handle: Some(handle),
         })
     }
 
-    fn init_active_segment(dir: &Path, start_seq: u64) -> Result<WalSegment> {
-        // Find existing segments
-        let mut highest_seg: Option<(u64, PathBuf)> = None;
+    fn init_segments(
+        dir: &Path,
+        start_seq: u64,
+    ) -> Result<(WalSegment, Vec<SealedSegmentMeta>, HashMap<u64, i64>)> {
+        let mut segment_paths: Vec<(u64, PathBuf)> = Vec::new();
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
             if path.is_file() {
                 if let Some(filename) = path.file_name().and_then(|f| f.to_str()) {
-                    if let Some(base_seq) = WalSegment::parse_base_seq_from_filename(filename) {
-                        if highest_seg.as_ref().is_none_or(|(s, _)| base_seq > *s) {
-                            highest_seg = Some((base_seq, path));
+                    if filename.ends_with(WAL_FILE_EXTENSION) {
+                        if let Some(base_seq) = WalSegment::parse_base_seq_from_filename(filename) {
+                            segment_paths.push((base_seq, path));
                         }
                     }
                 }
             }
         }
+        segment_paths.sort_by_key(|k| k.0);
 
-        match highest_seg {
-            Some((base_seq, path)) => WalSegment::open_append(path, base_seq),
-            None => WalSegment::create(dir, start_seq),
+        let Some((active_base_seq, active_path)) = segment_paths.pop() else {
+            return Ok((
+                WalSegment::create(dir, start_seq)?,
+                Vec::new(),
+                HashMap::new(),
+            ));
+        };
+
+        let mut sealed = Vec::with_capacity(segment_paths.len());
+        for (base_seq, path) in segment_paths {
+            let max_stream_offsets = Self::scan_segment_max_offsets(&path, base_seq)?;
+            sealed.push(SealedSegmentMeta {
+                base_seq,
+                path,
+                max_stream_offsets,
+            });
         }
+
+        let active_offsets = Self::scan_segment_max_offsets(&active_path, active_base_seq)?;
+        let active_segment = WalSegment::open_append(active_path, active_base_seq)?;
+        Ok((active_segment, sealed, active_offsets))
+    }
+
+    fn scan_segment_max_offsets(path: &Path, base_seq: u64) -> Result<HashMap<u64, i64>> {
+        let mut seg = WalSegment::open_append(path.to_path_buf(), base_seq)?;
+        let raw_data = seg.read_all()?;
+        let mut cursor = 0usize;
+        let mut max_offsets: HashMap<u64, i64> = HashMap::new();
+        while cursor < raw_data.len() {
+            match WalRecord::decode(&raw_data[cursor..]) {
+                Ok(Some((rec, consumed))) => {
+                    cursor += consumed;
+                    let entry = max_offsets.entry(rec.stream_id).or_insert(rec.offset);
+                    if rec.offset > *entry {
+                        *entry = rec.offset;
+                    }
+                }
+                _ => break,
+            }
+        }
+        Ok(max_offsets)
     }
 
     fn run_group_commit_loop(
         dir: PathBuf,
         config: WalConfig,
         mut segment: WalSegment,
+        mut active_stream_offsets: HashMap<u64, i64>,
+        sealed_segments: Arc<Mutex<Vec<SealedSegmentMeta>>>,
         next_seq: Arc<AtomicU64>,
         rx: Receiver<WalMessage>,
     ) {
@@ -150,66 +217,77 @@ impl FileWal {
                     payloads.clear();
                     pending_responses.clear();
 
-                    let mut push_write =
-                        |msg: WalMessage,
-                         headers: &mut Vec<[u8; HEADER_SIZE]>,
-                         payloads: &mut Vec<Bytes>,
-                         pending_responses: &mut Vec<(Sender<Result<u64>>, u64)>|
-                         -> bool {
-                            match msg {
-                                WalMessage::Append {
-                                    stream_id,
-                                    offset,
-                                    data,
-                                    resp,
-                                } => {
-                                    let seq = next_seq.fetch_add(1, Ordering::SeqCst);
+                    let mut push_write = |msg: WalMessage,
+                                          headers: &mut Vec<[u8; HEADER_SIZE]>,
+                                          payloads: &mut Vec<Bytes>,
+                                          pending_responses: &mut Vec<(
+                        Sender<Result<u64>>,
+                        u64,
+                    )>,
+                                          active_offsets: &mut HashMap<u64, i64>|
+                     -> bool {
+                        match msg {
+                            WalMessage::Append {
+                                stream_id,
+                                offset,
+                                data,
+                                resp,
+                            } => {
+                                let seq = next_seq.fetch_add(1, Ordering::SeqCst);
+                                let max_off = active_offsets.entry(stream_id).or_insert(offset);
+                                if offset > *max_off {
+                                    *max_off = offset;
+                                }
+                                headers
+                                    .push(WalRecord::encode_header(seq, stream_id, offset, &data));
+                                payloads.push(data);
+                                pending_responses.push((resp, seq));
+                                true
+                            }
+                            WalMessage::AppendBatch { entries, resp } => {
+                                if entries.is_empty() {
+                                    let seq = next_seq.load(Ordering::SeqCst).saturating_sub(1);
+                                    let _ = resp.send(Ok(seq));
+                                    return true;
+                                }
+                                let count = entries.len() as u64;
+                                let first_seq = next_seq.fetch_add(count, Ordering::SeqCst);
+                                let mut last_seq = first_seq;
+                                for (idx, (stream_id, offset, data)) in
+                                    entries.into_iter().enumerate()
+                                {
+                                    let seq = first_seq + idx as u64;
+                                    last_seq = seq;
+                                    let max_off = active_offsets.entry(stream_id).or_insert(offset);
+                                    if offset > *max_off {
+                                        *max_off = offset;
+                                    }
                                     headers.push(WalRecord::encode_header(
                                         seq, stream_id, offset, &data,
                                     ));
                                     payloads.push(data);
-                                    pending_responses.push((resp, seq));
-                                    true
                                 }
-                                WalMessage::AppendBatch { entries, resp } => {
-                                    if entries.is_empty() {
-                                        let seq = next_seq.load(Ordering::SeqCst).saturating_sub(1);
-                                        let _ = resp.send(Ok(seq));
-                                        return true;
-                                    }
-                                    let count = entries.len() as u64;
-                                    let first_seq = next_seq.fetch_add(count, Ordering::SeqCst);
-                                    let mut last_seq = first_seq;
-                                    for (idx, (stream_id, offset, data)) in
-                                        entries.into_iter().enumerate()
-                                    {
-                                        let seq = first_seq + idx as u64;
-                                        last_seq = seq;
-                                        headers.push(WalRecord::encode_header(
-                                            seq, stream_id, offset, &data,
-                                        ));
-                                        payloads.push(data);
-                                    }
-                                    pending_responses.push((resp, last_seq));
-                                    true
-                                }
-                                WalMessage::Flush { resp } => {
-                                    let _ = resp.send(segment.sync());
-                                    true
-                                }
-                                WalMessage::Trim { resp, .. } => {
-                                    let _ = resp.send(Ok(()));
-                                    true
-                                }
-                                WalMessage::Shutdown => false,
+                                pending_responses.push((resp, last_seq));
+                                true
                             }
-                        };
+                            WalMessage::Flush { resp } => {
+                                let _ = resp.send(segment.sync());
+                                true
+                            }
+                            WalMessage::Trim { resp, .. } => {
+                                let _ = resp.send(Ok(()));
+                                true
+                            }
+                            WalMessage::Shutdown => false,
+                        }
+                    };
 
                     if !push_write(
                         first_write,
                         &mut headers,
                         &mut payloads,
                         &mut pending_responses,
+                        &mut active_stream_offsets,
                     ) {
                         let _ = segment.sync();
                         return;
@@ -224,6 +302,7 @@ impl FileWal {
                                     &mut headers,
                                     &mut payloads,
                                     &mut pending_responses,
+                                    &mut active_stream_offsets,
                                 ) {
                                     let _ = segment.sync();
                                     return;
@@ -244,6 +323,7 @@ impl FileWal {
                                         &mut headers,
                                         &mut payloads,
                                         &mut pending_responses,
+                                        &mut active_stream_offsets,
                                     ) {
                                         let _ = segment.sync();
                                         return;
@@ -297,6 +377,12 @@ impl FileWal {
                         let new_base_seq = next_seq.load(Ordering::SeqCst);
                         match WalSegment::create(&dir, new_base_seq) {
                             Ok(new_segment) => {
+                                let sealed = SealedSegmentMeta {
+                                    base_seq: segment.base_seq,
+                                    path: segment.path.clone(),
+                                    max_stream_offsets: std::mem::take(&mut active_stream_offsets),
+                                };
+                                sealed_segments.lock().push(sealed);
                                 info!(
                                     "Rolled WAL segment to new base sequence {:020}",
                                     new_base_seq
@@ -382,6 +468,97 @@ impl FileWal {
                 }
             }
         }
+        self.sealed_segments
+            .lock()
+            .retain(|s| s.base_seq >= min_seq);
+        Ok(purged)
+    }
+
+    /// Reads all valid WAL records across every segment in chronological order.
+    pub fn read_all_records_from_disk(&self) -> Result<Vec<WalRecord>> {
+        let mut segment_paths: Vec<(u64, PathBuf)> = Vec::new();
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_file() {
+                if let Some(filename) = path.file_name().and_then(|f| f.to_str()) {
+                    if filename.ends_with(WAL_FILE_EXTENSION) {
+                        if let Some(base_seq) = WalSegment::parse_base_seq_from_filename(filename) {
+                            segment_paths.push((base_seq, path));
+                        }
+                    }
+                }
+            }
+        }
+        segment_paths.sort_by_key(|k| k.0);
+
+        let mut records = Vec::new();
+        for (base_seq, path) in segment_paths {
+            let mut segment = WalSegment::open_append(path, base_seq)?;
+            let raw_data = segment.read_all()?;
+            let mut cursor = 0usize;
+            while cursor < raw_data.len() {
+                match WalRecord::decode(&raw_data[cursor..]) {
+                    Ok(Some((rec, consumed))) => {
+                        cursor += consumed;
+                        records.push(rec);
+                    }
+                    _ => break,
+                }
+            }
+        }
+        Ok(records)
+    }
+
+    /// Deletes closed (immutable) WAL segments where every contained stream record
+    /// has been durably uploaded to S3 (`uploaded_offset > max_offset_in_segment`),
+    /// or belongs to a stream no longer active in `stream_uploaded_offsets`.
+    ///
+    /// The currently active segment is never deleted.
+    pub fn purge_uploaded_segments_inner(
+        &self,
+        stream_uploaded_offsets: &HashMap<u64, i64>,
+    ) -> Result<usize> {
+        let mut sealed = self.sealed_segments.lock();
+        if sealed.is_empty() {
+            return Ok(0);
+        }
+
+        let mut purged = 0usize;
+        let mut retained = Vec::with_capacity(sealed.len());
+
+        for seg in sealed.drain(..) {
+            let all_uploaded = seg.max_stream_offsets.iter().all(|(sid, &max_off)| {
+                match stream_uploaded_offsets.get(sid) {
+                    Some(&uploaded_off) => uploaded_off > max_off,
+                    // If stream_id is not present in active partitions (e.g. topic deleted),
+                    // do not block purging obsolete segments indefinitely.
+                    None => !stream_uploaded_offsets.is_empty(),
+                }
+            });
+
+            if all_uploaded {
+                match fs::remove_file(&seg.path) {
+                    Ok(()) => {
+                        purged += 1;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        // Already deleted externally
+                    }
+                    Err(e) => {
+                        error!(
+                            "Failed to remove obsolete WAL segment {:?}: {}",
+                            seg.path, e
+                        );
+                        retained.push(seg);
+                    }
+                }
+            } else {
+                retained.push(seg);
+            }
+        }
+
+        *sealed = retained;
         Ok(purged)
     }
 }
@@ -451,6 +628,26 @@ impl WalEngine for FileWal {
         resp_rx
             .recv()
             .map_err(|_| OxideMqError::Storage("WAL worker dropped response channel".to_string()))?
+    }
+
+    fn read_all_records(&self) -> Result<Vec<WalRecord>> {
+        self.read_all_records_from_disk()
+    }
+
+    fn read_stream(
+        &self,
+        stream_id: u64,
+        start_offset: i64,
+        max_bytes: usize,
+    ) -> Result<Vec<WalRecord>> {
+        FileWal::read_stream(self, stream_id, start_offset, max_bytes)
+    }
+
+    fn purge_uploaded_segments(
+        &self,
+        stream_uploaded_offsets: &HashMap<u64, i64>,
+    ) -> Result<usize> {
+        self.purge_uploaded_segments_inner(stream_uploaded_offsets)
     }
 }
 
@@ -578,5 +775,60 @@ mod tests {
         let s12 = wal.read_stream(12, 0, 1024).unwrap();
         assert_eq!(s12.len(), 1);
         assert!(s12[0].payload.is_empty());
+    }
+
+    #[test]
+    fn test_file_wal_purge_uploaded_segments_safety() {
+        let dir = tempdir().unwrap();
+        let config = WalConfig {
+            dir: dir.path().to_path_buf(),
+            max_segment_size_bytes: 120, // force frequent segment rollovers
+            group_commit_window_micros: 0,
+            max_batch_records: 1,
+            sync_to_disk: false,
+            direct_io: false,
+        };
+
+        let wal = FileWal::open(config).unwrap();
+        for i in 0..8i64 {
+            wal.append(100, i, b"segment-payload-0123456789abcdef")
+                .unwrap();
+        }
+        wal.flush().unwrap();
+
+        let count_wal_files = || {
+            fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|n| n.ends_with(WAL_FILE_EXTENSION))
+                })
+                .count()
+        };
+
+        let initial_files = count_wal_files();
+        assert!(
+            initial_files >= 3,
+            "expected multiple rolled WAL segments, got {}",
+            initial_files
+        );
+
+        // Nothing uploaded yet -> 0 segments purged
+        let mut uploaded = HashMap::new();
+        uploaded.insert(100u64, 0i64);
+        assert_eq!(wal.purge_uploaded_segments(&uploaded).unwrap(), 0);
+        assert_eq!(count_wal_files(), initial_files);
+
+        // Advance uploaded_offset past all records -> closed segments purged, active segment preserved!
+        uploaded.insert(100u64, 8i64);
+        let purged = wal.purge_uploaded_segments(&uploaded).unwrap();
+        assert!(purged >= 2, "expected closed segments to be purged");
+        assert_eq!(
+            count_wal_files(),
+            1,
+            "active WAL segment must never be deleted"
+        );
     }
 }
