@@ -644,6 +644,9 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
         loop {
             match kafka_listener.accept().await {
                 Ok((stream, peer_addr)) => {
+                    if let Err(e) = stream.set_nodelay(true) {
+                        warn!("Failed to set TCP_NODELAY for {}: {}", peer_addr, e);
+                    }
                     let engine = Arc::clone(&engine_for_tcp);
                     tokio::spawn(async move {
                         if let Err(e) = engine.process_connection(stream).await {
@@ -677,6 +680,12 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
                             loop {
                                 match ssl_listener.accept().await {
                                     Ok((stream, peer_addr)) => {
+                                        if let Err(e) = stream.set_nodelay(true) {
+                                            warn!(
+                                                "Failed to set TCP_NODELAY for TLS peer {}: {}",
+                                                peer_addr, e
+                                            );
+                                        }
                                         let engine = Arc::clone(&engine_for_ssl);
                                         let acceptor = acceptor.clone();
                                         tokio::spawn(async move {

@@ -432,11 +432,15 @@ impl BrokerEngine {
                                 });
                                 continue;
                             }
-                            let tp = TopicPartition::new(&t.topic, p.partition);
-                            let partition = self.cluster_state.get_or_create_partition(&tp);
+                            let partition = self
+                                .cluster_state
+                                .get_or_create_partition_by_name(&t.topic, p.partition);
 
                             let (err, base_off, append_time, start_off) = if let Err(e) = &fault {
-                                error!("Chaos fault injected on Produce for {}: {}", tp, e);
+                                error!(
+                                    "Chaos fault injected on Produce for {}-{}: {}",
+                                    t.topic, p.partition, e
+                                );
                                 (KafkaErrorCode::UnknownServer, -1, -1, 0)
                             } else if !self.enable_schema_validation && !p.has_compressed_records()
                             {
@@ -448,7 +452,10 @@ impl BrokerEngine {
                                         partition.log_start_offset(),
                                     ),
                                     Err(e) => {
-                                        error!("Failed to append records to {}: {}", tp, e);
+                                        error!(
+                                            "Failed to append records to {}-{}: {}",
+                                            t.topic, p.partition, e
+                                        );
                                         (KafkaErrorCode::UnknownServer, -1, -1, 0)
                                     }
                                 }
@@ -457,8 +464,8 @@ impl BrokerEngine {
                                 match p.decompressed_records() {
                                     Err(e) => {
                                         error!(
-                                            "Corrupted compressed record batch produced to {}: {}",
-                                            tp, e
+                                            "Corrupted compressed record batch produced to {}-{}: {}",
+                                            t.topic, p.partition, e
                                         );
                                         (KafkaErrorCode::CorruptMessage, -1, -1, 0)
                                     }
@@ -468,8 +475,8 @@ impl BrokerEngine {
                                         drop(decompressed);
                                         if !schema_valid {
                                             error!(
-                                                "Schema validation failed for record produced to {}",
-                                                tp
+                                                "Schema validation failed for record produced to {}-{}",
+                                                t.topic, p.partition
                                             );
                                             (KafkaErrorCode::InvalidRecord, -1, -1, 0)
                                         } else {
@@ -482,8 +489,8 @@ impl BrokerEngine {
                                                 ),
                                                 Err(e) => {
                                                     error!(
-                                                        "Failed to append records to {}: {}",
-                                                        tp, e
+                                                        "Failed to append records to {}-{}: {}",
+                                                        t.topic, p.partition, e
                                                     );
                                                     (KafkaErrorCode::UnknownServer, -1, -1, 0)
                                                 }
@@ -529,8 +536,8 @@ impl BrokerEngine {
                             AclOperation::Write,
                         );
                         let mut part_responses = Vec::with_capacity(t.partitions.len());
-                        for (part_idx, p) in t.partitions.into_iter().enumerate() {
-                            if !is_authorized {
+                        if !is_authorized {
+                            for p in t.partitions {
                                 part_responses.push(PartitionProduceResponse {
                                     partition: p.partition,
                                     error_code: KafkaErrorCode::TopicAuthorizationFailed,
@@ -538,13 +545,28 @@ impl BrokerEngine {
                                     log_append_time_ms: -1,
                                     log_start_offset: 0,
                                 });
-                                continue;
                             }
-                            let tp = TopicPartition::new(&t.topic, p.partition);
-                            let partition = self.cluster_state.get_or_create_partition(&tp);
+                            topic_responses.push(TopicProduceResponse {
+                                topic: t.topic,
+                                partitions: part_responses,
+                            });
+                            continue;
+                        }
 
+                        // Resolve all partitions for this topic under a single read lock & hash lookup.
+                        let resolved_parts = self.cluster_state.resolve_topic_partitions_iter(
+                            &t.topic,
+                            t.partitions.iter().map(|p| p.partition),
+                        );
+
+                        for (part_idx, (p, partition)) in
+                            t.partitions.into_iter().zip(resolved_parts).enumerate()
+                        {
                             if let Err(e) = &fault {
-                                error!("Chaos fault injected on Produce for {}: {}", tp, e);
+                                error!(
+                                    "Chaos fault injected on Produce for {}-{}: {}",
+                                    t.topic, p.partition, e
+                                );
                                 part_responses.push(PartitionProduceResponse {
                                     partition: p.partition,
                                     error_code: KafkaErrorCode::UnknownServer,
@@ -559,8 +581,8 @@ impl BrokerEngine {
                                 match p.decompressed_records() {
                                     Err(e) => {
                                         error!(
-                                            "Corrupted compressed record batch produced to {}: {}",
-                                            tp, e
+                                            "Corrupted compressed record batch produced to {}-{}: {}",
+                                            t.topic, p.partition, e
                                         );
                                         part_responses.push(PartitionProduceResponse {
                                             partition: p.partition,
@@ -577,8 +599,8 @@ impl BrokerEngine {
                                         drop(decompressed);
                                         if !schema_valid {
                                             error!(
-                                                "Schema validation failed for record produced to {}",
-                                                tp
+                                                "Schema validation failed for record produced to {}-{}",
+                                                t.topic, p.partition
                                             );
                                             part_responses.push(PartitionProduceResponse {
                                                 partition: p.partition,
@@ -667,11 +689,15 @@ impl BrokerEngine {
                             continue;
                         }
 
-                        let tp = TopicPartition::new(&t.topic, p.partition);
-                        let partition = self.cluster_state.get_or_create_partition(&tp);
+                        let partition = self
+                            .cluster_state
+                            .get_or_create_partition_by_name(&t.topic, p.partition);
 
                         let (err, records_bytes) = if let Err(e) = &fault {
-                            error!("Chaos fault injected on Fetch for {}: {}", tp, e);
+                            error!(
+                                "Chaos fault injected on Fetch for {}-{}: {}",
+                                t.topic, p.partition, e
+                            );
                             (KafkaErrorCode::UnknownServer, Bytes::new())
                         } else {
                             match partition
@@ -717,7 +743,10 @@ impl BrokerEngine {
                                     (KafkaErrorCode::None, b.freeze())
                                 }
                                 Err(e) => {
-                                    error!("Failed to fetch records from {}: {}", tp, e);
+                                    error!(
+                                        "Failed to fetch records from {}-{}: {}",
+                                        t.topic, p.partition, e
+                                    );
                                     (KafkaErrorCode::UnknownServer, Bytes::new())
                                 }
                             }
@@ -829,8 +858,9 @@ impl BrokerEngine {
                             continue;
                         }
 
-                        let tp = TopicPartition::new(&t.topic, p.partition);
-                        let partition = self.cluster_state.get_or_create_partition(&tp);
+                        let partition = self
+                            .cluster_state
+                            .get_or_create_partition_by_name(&t.topic, p.partition);
                         let offset = if p.timestamp == -2 {
                             partition.log_start_offset()
                         } else {
