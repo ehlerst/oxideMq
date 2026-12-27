@@ -7,7 +7,6 @@ use bytes::Bytes;
 use oxidemq_core::error::{OxideMqError, Result};
 use oxidemq_wal::WalEngine;
 use parking_lot::{Mutex, RwLock};
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
@@ -37,7 +36,6 @@ pub struct S3Stream {
     pub(crate) s3_objects: Arc<RwLock<Vec<S3ObjectMeta>>>,
     upload_lock: Mutex<()>,
     pub(crate) compact_lock: Mutex<()>,
-    in_flight_prefetch: Arc<Mutex<HashSet<String>>>,
 }
 
 impl S3Stream {
@@ -93,7 +91,6 @@ impl S3Stream {
             s3_objects: Arc::new(RwLock::new(Vec::new())),
             upload_lock: Mutex::new(()),
             compact_lock: Mutex::new(()),
-            in_flight_prefetch: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -147,67 +144,61 @@ impl S3Stream {
         self.append_with_count(payload, 1)
     }
 
-    /// Fetches pre-verified, zero-copy blocks for an S3 object (from Tier 2 `BlockCache` on hit,
-    /// or downloaded + hardware-CRC32C-verified once from S3 on miss).
+    /// Fetches pre-verified, zero-copy blocks for an S3 object using single-flight deduplication
+    /// and bounded global S3 concurrency inside `BlockCache`.
     #[optimize(speed)]
     fn fetch_object_blocks(&self, key: &str) -> Result<Arc<Vec<S3DataBlock>>> {
         let obj_cache_key = BlockKey::new(key, self.stream_id, -1);
-        if let Some(cached) = self.block_cache.get_blocks(&obj_cache_key) {
-            return Ok(cached);
-        }
-
-        let raw_obj = self.storage.get_object(key)?;
-        let decoded = S3ObjectCodec::decode_all_bytes(raw_obj)?;
-        let stream_blocks: Vec<S3DataBlock> = decoded
-            .into_iter()
-            .filter(|b| b.stream_id == self.stream_id)
-            .collect();
-        if stream_blocks.is_empty() {
-            return Err(OxideMqError::Storage(format!(
-                "Block not found in S3 object {}",
-                key
-            )));
-        }
-        let arc = Arc::new(stream_blocks);
-        self.block_cache.put_blocks(obj_cache_key, Arc::clone(&arc));
-        Ok(arc)
+        let stream_id = self.stream_id;
+        let storage = &self.storage;
+        self.block_cache.load_or_join_blocks(obj_cache_key, || {
+            let raw_obj = storage.get_object(key)?;
+            let decoded = S3ObjectCodec::decode_all_bytes(raw_obj)?;
+            let stream_blocks: Vec<S3DataBlock> = decoded
+                .into_iter()
+                .filter(|b| b.stream_id == stream_id)
+                .collect();
+            if stream_blocks.is_empty() {
+                return Err(OxideMqError::Storage(format!(
+                    "Block not found in S3 object {}",
+                    key
+                )));
+            }
+            Ok(stream_blocks)
+        })
     }
 
     /// Asynchronously prefetches the next sequential S3 object into Tier 2 `BlockCache`
-    /// without blocking the caller or duplicating in-flight downloads.
+    /// only when a load permit is immediately free (never competes with foreground consumers
+    /// or duplicates in-flight downloads).
     fn maybe_prefetch_object(&self, key: String) {
         let obj_cache_key = BlockKey::new(&key, self.stream_id, -1);
-        if self.block_cache.contains(&obj_cache_key) {
+        if self.block_cache.contains_or_in_flight(&obj_cache_key) {
             return;
         }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        {
-            let mut in_flight = self.in_flight_prefetch.lock();
-            if !in_flight.insert(key.clone()) {
-                return;
-            }
-        }
         let storage = Arc::clone(&self.storage);
         let block_cache = Arc::clone(&self.block_cache);
-        let in_flight = Arc::clone(&self.in_flight_prefetch);
         let stream_id = self.stream_id;
 
         handle.spawn_blocking(move || {
-            let res = storage
-                .get_object(&key)
-                .and_then(S3ObjectCodec::decode_all_bytes);
-            if let Ok(decoded) = res {
+            block_cache.try_prefetch_blocks(obj_cache_key, || {
+                let raw_obj = storage.get_object(&key)?;
+                let decoded = S3ObjectCodec::decode_all_bytes(raw_obj)?;
                 let stream_blocks: Vec<S3DataBlock> = decoded
                     .into_iter()
                     .filter(|b| b.stream_id == stream_id)
                     .collect();
-                if !stream_blocks.is_empty() {
-                    block_cache.put_blocks(obj_cache_key, Arc::new(stream_blocks));
+                if stream_blocks.is_empty() {
+                    return Err(OxideMqError::Storage(format!(
+                        "Block not found in S3 object {}",
+                        key
+                    )));
                 }
-            }
-            in_flight.lock().remove(&key);
+                Ok(stream_blocks)
+            });
         });
     }
 
