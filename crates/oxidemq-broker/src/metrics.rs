@@ -19,12 +19,15 @@ pub struct BrokerMetricsSnapshot {
     pub fetch_requests_total: u64,
     pub fetch_bytes_total: u64,
     pub fetch_errors_total: u64,
+    pub fetch_long_polls_total: u64,
     pub connections_active: i64,
     pub connections_total: u64,
     pub s3_uploads_total: u64,
     pub s3_upload_bytes_total: u64,
     pub s3_upload_errors_total: u64,
     pub s3_compactions_total: u64,
+    pub s3_objects_expired_total: u64,
+    pub s3_bytes_expired_total: u64,
     pub wal_segments_purged_total: u64,
 }
 
@@ -39,12 +42,15 @@ pub struct BrokerMetrics {
     fetch_requests_total: AtomicU64,
     fetch_bytes_total: AtomicU64,
     fetch_errors_total: AtomicU64,
+    fetch_long_polls_total: AtomicU64,
     connections_active: AtomicI64,
     connections_total: AtomicU64,
     s3_uploads_total: AtomicU64,
     s3_upload_bytes_total: AtomicU64,
     s3_upload_errors_total: AtomicU64,
     s3_compactions_total: AtomicU64,
+    s3_objects_expired_total: AtomicU64,
+    s3_bytes_expired_total: AtomicU64,
     wal_segments_purged_total: AtomicU64,
 }
 
@@ -100,6 +106,11 @@ impl BrokerMetrics {
     }
 
     #[inline(always)]
+    pub fn record_fetch_long_poll(&self) {
+        self.fetch_long_polls_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
     pub fn record_s3_upload(&self, bytes: u64) {
         self.s3_uploads_total.fetch_add(1, Ordering::Relaxed);
         if bytes > 0 {
@@ -116,6 +127,18 @@ impl BrokerMetrics {
     #[inline(always)]
     pub fn record_s3_compaction(&self) {
         self.s3_compactions_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub fn record_s3_retention_expired(&self, objects: u64, bytes: u64) {
+        if objects > 0 {
+            self.s3_objects_expired_total
+                .fetch_add(objects, Ordering::Relaxed);
+        }
+        if bytes > 0 {
+            self.s3_bytes_expired_total
+                .fetch_add(bytes, Ordering::Relaxed);
+        }
     }
 
     #[inline(always)]
@@ -148,12 +171,15 @@ impl BrokerMetrics {
             fetch_requests_total: self.fetch_requests_total.load(Ordering::Relaxed),
             fetch_bytes_total: self.fetch_bytes_total.load(Ordering::Relaxed),
             fetch_errors_total: self.fetch_errors_total.load(Ordering::Relaxed),
+            fetch_long_polls_total: self.fetch_long_polls_total.load(Ordering::Relaxed),
             connections_active: self.connections_active.load(Ordering::Relaxed),
             connections_total: self.connections_total.load(Ordering::Relaxed),
             s3_uploads_total: self.s3_uploads_total.load(Ordering::Relaxed),
             s3_upload_bytes_total: self.s3_upload_bytes_total.load(Ordering::Relaxed),
             s3_upload_errors_total: self.s3_upload_errors_total.load(Ordering::Relaxed),
             s3_compactions_total: self.s3_compactions_total.load(Ordering::Relaxed),
+            s3_objects_expired_total: self.s3_objects_expired_total.load(Ordering::Relaxed),
+            s3_bytes_expired_total: self.s3_bytes_expired_total.load(Ordering::Relaxed),
             wal_segments_purged_total: self.wal_segments_purged_total.load(Ordering::Relaxed),
         }
     }

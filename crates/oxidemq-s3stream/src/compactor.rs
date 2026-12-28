@@ -34,7 +34,7 @@ impl StreamCompactor {
             let mut run_bytes: usize = 0;
 
             for meta in sorted {
-                if meta.size_bytes < self.target_object_size {
+                if !meta.is_compacted && meta.size_bytes < self.target_object_size {
                     if !run.is_empty()
                         && run_bytes.saturating_add(meta.size_bytes) > self.target_object_size
                     {
@@ -64,6 +64,7 @@ impl StreamCompactor {
         let mut keys_to_delete = Vec::new();
         let mut min_offset = i64::MAX;
         let mut max_offset = i64::MIN;
+        let mut max_created_at_ms = 0u64;
         let mut total_records = 0;
         let mut accumulated_bytes: usize = 0;
 
@@ -92,6 +93,7 @@ impl StreamCompactor {
                 merged_blocks.push(block);
             }
 
+            max_created_at_ms = max_created_at_ms.max(meta.created_at_ms);
             accumulated_bytes = accumulated_bytes.saturating_add(raw_len);
             keys_to_delete.push(meta.key.clone());
 
@@ -122,6 +124,12 @@ impl StreamCompactor {
             end_offset: max_offset,
             record_count: total_records,
             size_bytes,
+            created_at_ms: if max_created_at_ms > 0 {
+                max_created_at_ms
+            } else {
+                crate::stream::now_millis()
+            },
+            is_compacted: true,
         };
 
         // Update stream metadata: replace old small objects with compacted object
