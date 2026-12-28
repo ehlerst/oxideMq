@@ -1134,12 +1134,36 @@ fn encode_otlp_metrics_payload(
         snap.s3_upload_errors_total,
     ));
     metric_list.push(OtlpMetric::counter_u64(
+        "oxidemq.fetch.long_polls",
+        "Total Fetch requests that entered async max_wait_ms long-polling",
+        "",
+        start_time_unix_nano,
+        &now_nanos,
+        snap.fetch_long_polls_total,
+    ));
+    metric_list.push(OtlpMetric::counter_u64(
         "oxidemq.s3.compactions",
         "Total S3Stream compaction merges completed",
         "",
         start_time_unix_nano,
         &now_nanos,
         snap.s3_compactions_total,
+    ));
+    metric_list.push(OtlpMetric::counter_u64(
+        "oxidemq.s3.objects_expired",
+        "Total S3 objects deleted by retention policy",
+        "",
+        start_time_unix_nano,
+        &now_nanos,
+        snap.s3_objects_expired_total,
+    ));
+    metric_list.push(OtlpMetric::counter_u64(
+        "oxidemq.s3.bytes_expired",
+        "Total S3 bytes reclaimed by retention policy",
+        "By",
+        start_time_unix_nano,
+        &now_nanos,
+        snap.s3_bytes_expired_total,
     ));
     metric_list.push(OtlpMetric::counter_u64(
         "oxidemq.wal.segments_purged",

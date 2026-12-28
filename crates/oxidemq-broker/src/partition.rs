@@ -203,6 +203,24 @@ impl Partition {
         self.stream.next_offset()
     }
 
+    #[inline]
+    pub fn cached_high_watermark(&self) -> i64 {
+        self.stream.cached_high_watermark()
+    }
+
+    #[inline]
+    pub fn register_hw_waiter(&self) -> oxidemq_s3stream::stream::StreamWaitGuard<'_> {
+        self.stream.register_hw_waiter()
+    }
+
+    pub fn enforce_retention(
+        &self,
+        retention_ms: Option<i64>,
+        retention_bytes: Option<i64>,
+    ) -> Result<(usize, u64)> {
+        self.stream.enforce_retention(retention_ms, retention_bytes)
+    }
+
     pub fn log_start_offset(&self) -> i64 {
         self.stream.start_offset()
     }

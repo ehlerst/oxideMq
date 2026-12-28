@@ -2277,7 +2277,11 @@ impl BrokerEngine {
             error_code: KafkaErrorCode,
             high_watermark: i64,
             last_stable_offset: i64,
+            log_start_offset: i64,
             batches: Vec<Bytes>,
+            fetch_offset: i64,
+            part_budget: usize,
+            partition: Option<Arc<crate::partition::Partition>>,
         }
 
         struct ResolvedTopic {
@@ -2293,7 +2297,7 @@ impl BrokerEngine {
         } else {
             usize::MAX
         };
-        let mut have_any_bytes = false;
+        let mut accumulated_bytes: usize = 0;
         let mut fetch_errors: u64 = 0;
 
         for (t_idx, t) in req.topics.into_iter().enumerate() {
@@ -2313,7 +2317,11 @@ impl BrokerEngine {
                         error_code: KafkaErrorCode::TopicAuthorizationFailed,
                         high_watermark: -1,
                         last_stable_offset: -1,
+                        log_start_offset: -1,
                         batches: Vec::new(),
+                        fetch_offset: p.fetch_offset,
+                        part_budget: 0,
+                        partition: None,
                     });
                     continue;
                 }
@@ -2333,24 +2341,49 @@ impl BrokerEngine {
                         error_code: KafkaErrorCode::UnknownServer,
                         high_watermark: partition.high_watermark(),
                         last_stable_offset: partition.last_stable_offset(),
+                        log_start_offset: partition.log_start_offset(),
                         batches: Vec::new(),
+                        fetch_offset: p.fetch_offset,
+                        part_budget: 0,
+                        partition: None,
                     });
                     continue;
                 }
 
-                let part_budget = if have_any_bytes {
+                let start_off = partition.log_start_offset();
+                let hw = partition.high_watermark();
+                if p.fetch_offset < start_off || p.fetch_offset > hw {
+                    parts_out.push(ResolvedPartition {
+                        partition_index: p.partition,
+                        error_code: KafkaErrorCode::OffsetOutOfRange,
+                        high_watermark: hw,
+                        last_stable_offset: partition.last_stable_offset(),
+                        log_start_offset: start_off,
+                        batches: Vec::new(),
+                        fetch_offset: p.fetch_offset,
+                        part_budget: 0,
+                        partition: None,
+                    });
+                    continue;
+                }
+
+                let part_budget = if accumulated_bytes > 0 {
                     (p.partition_max_bytes.max(0) as usize).min(remaining_response_bytes)
                 } else {
                     p.partition_max_bytes.max(0) as usize
                 };
 
-                if have_any_bytes && part_budget == 0 {
+                if accumulated_bytes > 0 && part_budget == 0 {
                     parts_out.push(ResolvedPartition {
                         partition_index: p.partition,
                         error_code: KafkaErrorCode::None,
-                        high_watermark: partition.high_watermark(),
+                        high_watermark: hw,
                         last_stable_offset: partition.last_stable_offset(),
+                        log_start_offset: start_off,
                         batches: Vec::new(),
+                        fetch_offset: p.fetch_offset,
+                        part_budget: 0,
+                        partition: Some(partition),
                     });
                     continue;
                 }
@@ -2360,7 +2393,7 @@ impl BrokerEngine {
                     let batches = filter_fetch_batches(cached, req.isolation_level, &partition);
                     let bytes_len: usize = batches.iter().map(|b| b.len()).sum();
                     if bytes_len > 0 {
-                        have_any_bytes = true;
+                        accumulated_bytes = accumulated_bytes.saturating_add(bytes_len);
                         remaining_response_bytes =
                             remaining_response_bytes.saturating_sub(bytes_len);
                     }
@@ -2369,16 +2402,24 @@ impl BrokerEngine {
                         error_code: KafkaErrorCode::None,
                         high_watermark: partition.high_watermark(),
                         last_stable_offset: partition.last_stable_offset(),
+                        log_start_offset: partition.log_start_offset(),
                         batches,
+                        fetch_offset: p.fetch_offset,
+                        part_budget,
+                        partition: Some(partition),
                     });
                 } else {
                     // Cold S3 miss: defer to concurrent `spawn_blocking` fan-out.
                     parts_out.push(ResolvedPartition {
                         partition_index: p.partition,
                         error_code: KafkaErrorCode::None,
-                        high_watermark: partition.high_watermark(),
+                        high_watermark: hw,
                         last_stable_offset: partition.last_stable_offset(),
+                        log_start_offset: start_off,
                         batches: Vec::new(),
+                        fetch_offset: p.fetch_offset,
+                        part_budget,
+                        partition: Some(Arc::clone(&partition)),
                     });
                     cold_misses.push((t_idx, p_idx, partition, p.fetch_offset, part_budget));
                 }
@@ -2404,8 +2445,11 @@ impl BrokerEngine {
             match res {
                 Ok(raw_batches) => {
                     rp.batches = filter_fetch_batches(raw_batches, req.isolation_level, &partition);
+                    let bytes_len: usize = rp.batches.iter().map(|b| b.len()).sum();
+                    accumulated_bytes = accumulated_bytes.saturating_add(bytes_len);
                     rp.high_watermark = partition.high_watermark();
                     rp.last_stable_offset = partition.last_stable_offset();
+                    rp.log_start_offset = partition.log_start_offset();
                 }
                 Err(e) => {
                     error!(
@@ -2434,8 +2478,11 @@ impl BrokerEngine {
                     Ok(raw_batches) => {
                         rp.batches =
                             filter_fetch_batches(raw_batches, req.isolation_level, &partition);
+                        let bytes_len: usize = rp.batches.iter().map(|b| b.len()).sum();
+                        accumulated_bytes = accumulated_bytes.saturating_add(bytes_len);
                         rp.high_watermark = partition.high_watermark();
                         rp.last_stable_offset = partition.last_stable_offset();
+                        rp.log_start_offset = partition.log_start_offset();
                     }
                     Err(e) => {
                         error!(
@@ -2444,6 +2491,116 @@ impl BrokerEngine {
                         );
                         fetch_errors += 1;
                         rp.error_code = KafkaErrorCode::UnknownServer;
+                    }
+                }
+            }
+        }
+
+        // Async Fetch long-polling (`max_wait_ms` / `min_bytes`):
+        // When caught up and `accumulated_bytes < min_bytes`, sleep until any requested
+        // partition receives a new batch (sub-millisecond wakeup via S3Stream::hw_notify)
+        // or `max_wait_ms` expires. Zero overhead when data is already ready.
+        let min_bytes = req.min_bytes.max(1) as usize;
+        let max_wait_ms = req.max_wait_ms.clamp(0, 30_000) as u64;
+        if accumulated_bytes < min_bytes && max_wait_ms > 0 && fetch_errors == 0 {
+            let mut wait_targets: Vec<(usize, usize, Arc<crate::partition::Partition>, i64)> =
+                Vec::new();
+            for (t_idx, rt) in resolved_topics.iter().enumerate() {
+                for (p_idx, rp) in rt.partitions.iter().enumerate() {
+                    if rp.error_code == KafkaErrorCode::None && rp.part_budget > 0 {
+                        if let Some(ref part) = rp.partition {
+                            let seen_hw = part.cached_high_watermark().max(rp.fetch_offset);
+                            wait_targets.push((t_idx, p_idx, Arc::clone(part), seen_hw));
+                        }
+                    }
+                }
+            }
+
+            if !wait_targets.is_empty() {
+                self.metrics.record_fetch_long_poll();
+                let deadline =
+                    tokio::time::Instant::now() + std::time::Duration::from_millis(max_wait_ms);
+
+                while accumulated_bytes < min_bytes {
+                    let has_immediate = wait_targets
+                        .iter()
+                        .any(|(_, _, part, seen_hw)| part.cached_high_watermark() > *seen_hw);
+
+                    if !has_immediate {
+                        let guards: Vec<_> = wait_targets
+                            .iter()
+                            .map(|(_, _, part, _)| part.register_hw_waiter())
+                            .collect();
+                        let mut futures: Vec<_> =
+                            guards.iter().map(|g| Box::pin(g.notified())).collect();
+                        for f in &mut futures {
+                            f.as_mut().enable();
+                        }
+
+                        // Dekker re-check after enabling all Notified waiters (zero lost wakeups).
+                        let woke_during_register = wait_targets
+                            .iter()
+                            .any(|(_, _, part, seen_hw)| part.cached_high_watermark() > *seen_hw);
+
+                        if !woke_during_register {
+                            let wait_res = tokio::time::timeout_at(
+                                deadline,
+                                std::future::poll_fn(|cx| {
+                                    use std::future::Future;
+                                    for f in &mut futures {
+                                        if f.as_mut().poll(cx).is_ready() {
+                                            return std::task::Poll::Ready(());
+                                        }
+                                    }
+                                    std::task::Poll::Pending
+                                }),
+                            )
+                            .await;
+
+                            if wait_res.is_err() {
+                                break;
+                            }
+                        }
+                    }
+
+                    // Re-read partitions that received newly appended batches.
+                    let mut new_total_bytes = 0usize;
+                    let max_total = if req.max_bytes > 0 {
+                        req.max_bytes as usize
+                    } else {
+                        usize::MAX
+                    };
+
+                    for (t_idx, p_idx, part, seen_hw) in &mut wait_targets {
+                        let cur_hw = part.cached_high_watermark();
+                        let rp = &mut resolved_topics[*t_idx].partitions[*p_idx];
+                        if cur_hw > *seen_hw {
+                            let budget = if new_total_bytes > 0 {
+                                rp.part_budget
+                                    .min(max_total.saturating_sub(new_total_bytes))
+                            } else {
+                                rp.part_budget
+                            };
+                            if budget > 0 {
+                                if let Some(cached) =
+                                    part.try_read_records_cached(rp.fetch_offset, budget)
+                                {
+                                    rp.batches =
+                                        filter_fetch_batches(cached, req.isolation_level, part);
+                                }
+                            }
+                            rp.high_watermark = part.high_watermark();
+                            rp.last_stable_offset = part.last_stable_offset();
+                            rp.log_start_offset = part.log_start_offset();
+                            *seen_hw = cur_hw;
+                        }
+                        let part_bytes: usize = rp.batches.iter().map(|b| b.len()).sum();
+                        new_total_bytes = new_total_bytes.saturating_add(part_bytes);
+                    }
+
+                    accumulated_bytes = new_total_bytes;
+                    if accumulated_bytes >= min_bytes || tokio::time::Instant::now() >= deadline {
+                        break;
                     }
                 }
             }
@@ -2505,7 +2662,7 @@ impl BrokerEngine {
                 headers.put_i64(rp.high_watermark);
                 if header.api_version >= 4 {
                     headers.put_i64(rp.last_stable_offset);
-                    headers.put_i64(0); // log_start_offset
+                    headers.put_i64(rp.log_start_offset);
                     headers.put_i32(-1); // aborted_transactions
                 }
                 let rec_len: usize = rp.batches.iter().map(|b| b.len()).sum();
@@ -4830,5 +4987,119 @@ mod tests {
         drop(c1);
         h1.await.unwrap().unwrap();
         h2.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_fetch_long_polling_max_wait_wakeup_and_retention_out_of_range() {
+        use oxidemq_protocol::messages::{FetchPartition, FetchTopic};
+
+        let engine = Arc::new(create_test_engine());
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let server_engine = Arc::clone(&engine);
+        let server_handle =
+            tokio::spawn(async move { server_engine.process_connection(server).await });
+
+        async fn send_fetch<S: AsyncRead + AsyncWrite + Unpin>(
+            stream: &mut S,
+            corr_id: i32,
+            topic: &str,
+            fetch_offset: i64,
+            max_wait_ms: i32,
+            min_bytes: i32,
+        ) -> FetchResponse {
+            let hdr = RequestHeader::new(ApiKey::Fetch, 6, corr_id, Some("lp-consumer"));
+            let req = FetchRequest {
+                max_wait_ms,
+                min_bytes,
+                max_bytes: 1024 * 1024,
+                isolation_level: 0,
+                topics: vec![FetchTopic {
+                    topic: topic.into(),
+                    partitions: vec![FetchPartition {
+                        partition: 0,
+                        fetch_offset,
+                        partition_max_bytes: 1024 * 1024,
+                    }],
+                }],
+            };
+            let mut body = BytesMut::new();
+            hdr.encode(&mut body);
+            req.encode(&mut body, 6);
+            let mut frame = BytesMut::with_capacity(4 + body.len());
+            frame.put_i32(body.len() as i32);
+            frame.extend_from_slice(&body);
+            stream.write_all(&frame).await.unwrap();
+            stream.flush().await.unwrap();
+
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf).await.unwrap();
+            let resp_len = i32::from_be_bytes(len_buf) as usize;
+            let mut resp_buf = vec![0u8; resp_len];
+            stream.read_exact(&mut resp_buf).await.unwrap();
+            let mut resp_bytes = Bytes::from(resp_buf);
+            let rh = ResponseHeader::decode(&mut resp_bytes).unwrap();
+            assert_eq!(rh.correlation_id, corr_id);
+            FetchResponse::decode(&mut resp_bytes, 6).unwrap()
+        }
+
+        // 1. Idle Fetch with max_wait_ms=120 sleeps instead of returning in 0 ms.
+        let t0 = std::time::Instant::now();
+        let idle_resp = send_fetch(&mut client, 1, "lp-topic", 0, 120, 1).await;
+        let idle_elapsed = t0.elapsed();
+        assert!(
+            idle_elapsed >= std::time::Duration::from_millis(90),
+            "Expected long-poll to wait ~120ms, elapsed={:?}",
+            idle_elapsed
+        );
+        assert_eq!(
+            idle_resp.responses[0].partitions[0].error_code,
+            KafkaErrorCode::None
+        );
+        assert!(idle_resp.responses[0].partitions[0].records.is_empty());
+        assert!(engine.metrics().snapshot().fetch_long_polls_total >= 1);
+
+        // 2. Fetch with max_wait_ms=5000 wakes immediately (< 250ms) when a producer appends!
+        let prod_engine = Arc::clone(&engine);
+        let producer_task = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let part = prod_engine
+                .cluster_state()
+                .get_or_create_partition_by_name("lp-topic", 0);
+            part.append_records(Bytes::from_static(b"hello-long-poll"))
+                .unwrap();
+        });
+
+        let t1 = std::time::Instant::now();
+        let wake_resp = send_fetch(&mut client, 2, "lp-topic", 0, 5000, 1).await;
+        let wake_elapsed = t1.elapsed();
+        producer_task.await.unwrap();
+        assert!(
+            wake_elapsed < std::time::Duration::from_millis(500),
+            "Expected instant wakeup on append, elapsed={:?}",
+            wake_elapsed
+        );
+        assert_eq!(
+            wake_resp.responses[0].partitions[0].error_code,
+            KafkaErrorCode::None
+        );
+        assert_eq!(
+            wake_resp.responses[0].partitions[0].records.as_ref(),
+            b"hello-long-poll"
+        );
+        assert_eq!(wake_resp.responses[0].partitions[0].high_watermark, 1);
+
+        // 3. After retention advances log_start_offset to 1, fetching offset 0 returns OffsetOutOfRange!
+        let part = engine
+            .cluster_state()
+            .get_or_create_partition_by_name("lp-topic", 0);
+        part.advance_log_start_offset(1);
+        let oor_resp = send_fetch(&mut client, 3, "lp-topic", 0, 100, 1).await;
+        assert_eq!(
+            oor_resp.responses[0].partitions[0].error_code,
+            KafkaErrorCode::OffsetOutOfRange
+        );
+
+        drop(client);
+        server_handle.await.unwrap().unwrap();
     }
 }

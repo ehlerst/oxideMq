@@ -159,7 +159,7 @@ impl ClusterState {
     }
 
     #[inline]
-    fn bump_metadata_version(&self) {
+    pub fn bump_metadata_version(&self) {
         self.metadata_version.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -434,6 +434,44 @@ impl ClusterState {
     /// Retrieves registered topic metadata if present.
     pub fn get_topic(&self, name: &str) -> Option<TopicRegistration> {
         self.topics.read().get(name).cloned()
+    }
+
+    /// Resolves effective `(retention_ms, retention_bytes)` for a topic by checking per-topic
+    /// `CreateTopics`/`AlterConfigs` overrides (`retention.ms`, `retention.bytes`) and falling
+    /// back to broker-level defaults. A value `<= 0` (e.g. `-1`) disables that limit.
+    pub fn topic_retention(
+        &self,
+        topic: &str,
+        default_retention_ms: Option<i64>,
+        default_retention_bytes: Option<i64>,
+    ) -> (Option<i64>, Option<i64>) {
+        let topics = self.topics.read();
+        let Some(reg) = topics.get(topic) else {
+            return (
+                default_retention_ms.filter(|&v| v > 0),
+                default_retention_bytes.filter(|&v| v > 0),
+            );
+        };
+
+        let ms = match reg
+            .configs
+            .get("retention.ms")
+            .and_then(|s| s.parse::<i64>().ok())
+        {
+            Some(v) if v > 0 => Some(v),
+            Some(_) => None,
+            None => default_retention_ms.filter(|&v| v > 0),
+        };
+        let bytes = match reg
+            .configs
+            .get("retention.bytes")
+            .and_then(|s| s.parse::<i64>().ok())
+        {
+            Some(v) if v > 0 => Some(v),
+            Some(_) => None,
+            None => default_retention_bytes.filter(|&v| v > 0),
+        };
+        (ms, bytes)
     }
 
     /// Returns a list of all active topic names.

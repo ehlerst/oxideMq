@@ -7,8 +7,38 @@ use bytes::Bytes;
 use oxidemq_core::error::{OxideMqError, Result};
 use oxidemq_wal::WalEngine;
 use parking_lot::{Mutex, RwLock};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::Notify;
+
+#[inline]
+pub(crate) fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// RAII guard tracking an active `Fetch` long-poll waiter on a stream.
+/// Keeps `S3Stream::hw_waiters` accurate even if a connection future is dropped or cancelled.
+pub struct StreamWaitGuard<'a> {
+    stream: &'a S3Stream,
+}
+
+impl<'a> StreamWaitGuard<'a> {
+    #[inline]
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'a> {
+        self.stream.hw_notify.notified()
+    }
+}
+
+impl Drop for StreamWaitGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.stream.hw_waiters.fetch_sub(1, Ordering::Release);
+    }
+}
 
 /// Tracks metadata of an uploaded S3 object associated with a stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +48,8 @@ pub struct S3ObjectMeta {
     pub end_offset: i64,
     pub record_count: u32,
     pub size_bytes: usize,
+    pub created_at_ms: u64,
+    pub is_compacted: bool,
 }
 
 /// A decoupled, cloud-native streaming storage stream backed by WAL and S3.
@@ -36,6 +68,8 @@ pub struct S3Stream {
     pub(crate) s3_objects: Arc<RwLock<Vec<S3ObjectMeta>>>,
     upload_lock: Mutex<()>,
     pub(crate) compact_lock: Mutex<()>,
+    hw_notify: Notify,
+    hw_waiters: AtomicUsize,
 }
 
 impl S3Stream {
@@ -91,6 +125,8 @@ impl S3Stream {
             s3_objects: Arc::new(RwLock::new(Vec::new())),
             upload_lock: Mutex::new(()),
             compact_lock: Mutex::new(()),
+            hw_notify: Notify::new(),
+            hw_waiters: AtomicUsize::new(0),
         }
     }
 
@@ -126,14 +162,31 @@ impl S3Stream {
         self.cache_record_with_count(offset, payload, count);
     }
 
-    /// Inserts a WAL-committed payload with an explicit record count into Tier 1 `LogCache`
-    /// and advances `cached_hw` so the background S3 uploader can safely flush up to this offset.
+    /// Inserts a WAL-committed payload with an explicit record count into Tier 1 `LogCache`,
+    /// advances `cached_hw`, and wakes any long-polling `Fetch` consumers waiting on this stream.
     #[inline]
     #[optimize(speed)]
     pub fn cache_record_with_count(&self, offset: i64, payload: Bytes, record_count: i64) {
         let end_next = offset.saturating_add(record_count.max(1));
         self.log_cache.put(self.stream_id, offset, payload);
-        self.cached_hw.fetch_max(end_next, Ordering::Release);
+        self.cached_hw.fetch_max(end_next, Ordering::SeqCst);
+        if self.hw_waiters.load(Ordering::SeqCst) > 0 {
+            self.hw_notify.notify_waiters();
+        }
+    }
+
+    /// Returns the high watermark of records already visible in `LogCache` (or recovered from S3).
+    #[inline]
+    pub fn cached_high_watermark(&self) -> i64 {
+        self.cached_hw.load(Ordering::SeqCst)
+    }
+
+    /// Registers a `Fetch` long-polling waiter on this stream. Call `guard.notified().enable()`
+    /// before re-checking `cached_high_watermark()` to guarantee zero lost wakeups.
+    #[inline]
+    pub fn register_hw_waiter(&self) -> StreamWaitGuard<'_> {
+        self.hw_waiters.fetch_add(1, Ordering::SeqCst);
+        StreamWaitGuard { stream: self }
     }
 
     /// Appends a payload to the stream.
@@ -388,6 +441,8 @@ impl S3Stream {
                 end_offset,
                 record_count,
                 size_bytes,
+                created_at_ms: now_millis(),
+                is_compacted: false,
             });
         }
 
@@ -535,9 +590,9 @@ impl S3Stream {
                 start_offset: start_off,
                 end_offset: end_off,
                 record_count: (end_off - start_off + 1).max(1) as u32,
-                // Compacted objects are marked at max size so they are not re-compacted unnecessarily;
-                // regular .data objects remain eligible for compaction.
-                size_bytes: if is_compacted { usize::MAX } else { 0 },
+                size_bytes: 0,
+                created_at_ms: now_millis(),
+                is_compacted,
             });
         }
 
@@ -555,6 +610,105 @@ impl S3Stream {
         }
 
         Ok(recovered_count)
+    }
+
+    /// Enforces time-based (`retention_ms`) and/or size-based (`retention_bytes`) retention over
+    /// uploaded immutable S3 objects for this stream.
+    ///
+    /// Deletes expired oldest objects from S3, advances `start_offset` (`log_start_offset`),
+    /// and trims Tier 1 `LogCache` + WAL metadata. Returns `(objects_deleted, bytes_deleted)`.
+    pub fn enforce_retention(
+        &self,
+        retention_ms: Option<i64>,
+        retention_bytes: Option<i64>,
+    ) -> Result<(usize, u64)> {
+        self.enforce_retention_at(now_millis(), retention_ms, retention_bytes)
+    }
+
+    /// Deterministic variant of `enforce_retention` accepting an explicit `now_ms` timestamp
+    /// for unit and integration testing.
+    pub fn enforce_retention_at(
+        &self,
+        now_ms: u64,
+        retention_ms: Option<i64>,
+        retention_bytes: Option<i64>,
+    ) -> Result<(usize, u64)> {
+        let max_age_ms = retention_ms.filter(|&v| v > 0).map(|v| v as u64);
+        let max_bytes = retention_bytes.filter(|&v| v > 0).map(|v| v as u64);
+        if max_age_ms.is_none() && max_bytes.is_none() {
+            return Ok((0, 0));
+        }
+
+        // Coordinate with StreamCompactor so retention never deletes an object mid-compaction.
+        let _compact_guard = self.compact_lock.lock();
+
+        let (keys_to_delete, deleted_bytes, new_start_offset) = {
+            let mut s3_objs = self.s3_objects.write();
+            if s3_objs.is_empty() {
+                return Ok((0, 0));
+            }
+            s3_objs.sort_by_key(|m| m.start_offset);
+
+            let mut delete_count = 0usize;
+
+            // 1. Time-based expiration: expire oldest contiguous prefix older than `max_age_ms`.
+            if let Some(age_limit) = max_age_ms {
+                while delete_count < s3_objs.len() {
+                    let age = now_ms.saturating_sub(s3_objs[delete_count].created_at_ms);
+                    if age >= age_limit {
+                        delete_count += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            // 2. Size-based expiration: while remaining objects exceed `max_bytes`, expire oldest
+            //    objects while keeping at least the newest 1 immutable object (Kafka active-segment rule).
+            if let Some(byte_limit) = max_bytes {
+                let mut remaining_bytes: u64 = s3_objs[delete_count..]
+                    .iter()
+                    .map(|m| m.size_bytes as u64)
+                    .sum();
+                while delete_count + 1 < s3_objs.len() && remaining_bytes > byte_limit {
+                    remaining_bytes =
+                        remaining_bytes.saturating_sub(s3_objs[delete_count].size_bytes as u64);
+                    delete_count += 1;
+                }
+            }
+
+            if delete_count == 0 {
+                return Ok((0, 0));
+            }
+
+            let expired: Vec<S3ObjectMeta> = s3_objs.drain(..delete_count).collect();
+            let mut keys = Vec::with_capacity(expired.len());
+            let mut bytes: u64 = 0;
+            let mut max_expired_end: i64 = -1;
+            for m in expired {
+                bytes = bytes.saturating_add(m.size_bytes as u64);
+                max_expired_end = max_expired_end.max(m.end_offset);
+                keys.push(m.key);
+            }
+            let next_start = if let Some(first_kept) = s3_objs.first() {
+                first_kept
+                    .start_offset
+                    .max(max_expired_end.saturating_add(1))
+            } else {
+                max_expired_end.saturating_add(1)
+            };
+            (keys, bytes, next_start)
+        };
+
+        let deleted_count = keys_to_delete.len();
+
+        // Advance log_start_offset and trim in-memory + WAL watermarks before deleting from S3
+        // so concurrent readers never observe a missing object before start_offset advances.
+        self.advance_start_offset(new_start_offset);
+        let _ = self.wal.trim(self.stream_id, new_start_offset);
+        self.storage.delete_objects(&keys_to_delete)?;
+
+        Ok((deleted_count, deleted_bytes))
     }
 }
 
@@ -836,5 +990,70 @@ mod tests {
         let post_recovery = recovered.fetch(5, 1024).unwrap();
         assert_eq!(post_recovery.len(), 1);
         assert_eq!(post_recovery[0].1.as_ref(), b"chunk-5-to-9");
+    }
+
+    #[test]
+    fn test_s3_stream_retention_ms_and_bytes_gc() {
+        let wal = Arc::new(MemoryWal::new());
+        let storage = Arc::new(MemoryObjectStorage::new());
+        let log_cache = Arc::new(LogCache::new(1024 * 1024));
+        let block_cache = Arc::new(BlockCache::new(1024 * 1024));
+        let stream = S3Stream::new(
+            600,
+            0,
+            wal,
+            Arc::clone(&storage) as Arc<dyn ObjectStorage>,
+            log_cache,
+            block_cache,
+        );
+
+        // Upload 4 objects of ~1 KiB each with distinct offsets and staggered timestamps.
+        for i in 0..4i64 {
+            let start = i * 10;
+            let end = start + 9;
+            stream
+                .upload_batch(start, end, vec![Bytes::from(vec![i as u8; 1024])])
+                .unwrap();
+        }
+        stream.next_offset.store(40, Ordering::Release);
+        stream.uploaded_offset.store(40, Ordering::Release);
+
+        // Stamp synthetic creation times: obj0=1000, obj1=2000, obj2=5000, obj3=9000
+        {
+            let mut objs = stream.s3_objects.write();
+            objs[0].created_at_ms = 1_000;
+            objs[1].created_at_ms = 2_000;
+            objs[2].created_at_ms = 5_000;
+            objs[3].created_at_ms = 9_000;
+        }
+        assert_eq!(stream.s3_object_count(), 4);
+
+        // 1. Time-based retention: at now=10_000 with retention_ms=6_000, obj0 (age 9s) and
+        //    obj1 (age 8s) expire; obj2 (age 5s) and obj3 (age 1s) remain.
+        let (expired_objs, expired_bytes) = stream
+            .enforce_retention_at(10_000, Some(6_000), None)
+            .unwrap();
+        assert_eq!(expired_objs, 2);
+        assert!(expired_bytes >= 2048);
+        assert_eq!(stream.s3_object_count(), 2);
+        assert_eq!(stream.start_offset(), 20);
+        assert_eq!(storage.list_objects("streams/600/").unwrap().len(), 2);
+
+        // 2. Size-based retention: cap to 1500 bytes -> expires obj2, preserves newest obj3 (active tail).
+        let (expired_objs2, expired_bytes2) = stream
+            .enforce_retention_at(10_000, None, Some(1_500))
+            .unwrap();
+        assert_eq!(expired_objs2, 1);
+        assert!(expired_bytes2 >= 1024);
+        assert_eq!(stream.s3_object_count(), 1);
+        assert_eq!(stream.start_offset(), 30);
+        assert_eq!(storage.list_objects("streams/600/").unwrap().len(), 1);
+
+        // Fetching trimmed offsets returns empty; fetching retained offset 30 returns obj3.
+        assert!(stream.fetch(0, 4096).unwrap().is_empty());
+        let live = stream.fetch(30, 4096).unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].0, 30);
+        assert_eq!(live[0].1.len(), 1024);
     }
 }

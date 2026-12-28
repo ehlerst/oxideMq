@@ -767,6 +767,81 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
                 }
             }
         });
+
+        // Background S3 Retention Reaper: enforces per-topic and broker-default retention.ms / retention.bytes
+        let retention_interval_secs = std::env::var("OXIDEMQ_RETENTION_CHECK_INTERVAL_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(15)
+            .max(1);
+        let default_retention_ms = std::env::var("OXIDEMQ_RETENTION_MS")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|&v| v > 0);
+        let default_retention_bytes = std::env::var("OXIDEMQ_RETENTION_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|&v| v > 0);
+        let retention_state = Arc::clone(&cluster_state);
+        let retention_metrics = Arc::clone(&metrics);
+        info!(
+            "Spawning background S3Stream retention reaper (interval={}s, default_ms={:?}, default_bytes={:?})",
+            retention_interval_secs, default_retention_ms, default_retention_bytes
+        );
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(retention_interval_secs));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await; // skip immediate tick at t=0
+            loop {
+                ticker.tick().await;
+                let partitions = retention_state.all_partitions();
+                let mut any_trimmed = false;
+                for part in partitions {
+                    let (ret_ms, ret_bytes) = retention_state.topic_retention(
+                        &part.topic_partition.topic,
+                        default_retention_ms,
+                        default_retention_bytes,
+                    );
+                    if ret_ms.is_none() && ret_bytes.is_none() {
+                        continue;
+                    }
+                    let stream = Arc::clone(&part.stream);
+                    let r_metrics = Arc::clone(&retention_metrics);
+                    let tp_label = format!(
+                        "{}-{}",
+                        part.topic_partition.topic, part.topic_partition.partition
+                    );
+                    let trimmed = tokio::task::spawn_blocking(move || {
+                        match stream.enforce_retention(ret_ms, ret_bytes) {
+                            Ok((objs, bytes)) if objs > 0 => {
+                                r_metrics.record_s3_retention_expired(objs as u64, bytes);
+                                info!(
+                                    "Retention GC expired {} S3 object(s) ({} bytes) for {} (new log_start_offset={})",
+                                    objs,
+                                    bytes,
+                                    tp_label,
+                                    stream.start_offset()
+                                );
+                                true
+                            }
+                            Ok(_) => false,
+                            Err(e) => {
+                                warn!("S3 retention enforcement failed for {}: {}", tp_label, e);
+                                false
+                            }
+                        }
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if trimmed {
+                        any_trimmed = true;
+                    }
+                }
+                if any_trimmed {
+                    retention_state.bump_metadata_version();
+                }
+            }
+        });
     }
 
     // Periodic metadata checkpointing (only writes when topology changes or groups exist)
