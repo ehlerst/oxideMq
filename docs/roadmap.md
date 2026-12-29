@@ -1,6 +1,6 @@
 # oxideMq — Engineering Roadmap
 
-## Released Milestones (`v0.1.0` – `v0.7.1`)
+## Released Milestones (`v0.1.0` – `v0.8.0`)
 
 ### Core Engine & Wire Protocol
 - **Rust 1.101.0 Speed-First Toolchain:** Fat LTO (`codegen-units = 1`, `trim-paths = "all"`), `#[optimize(speed)]` hot paths, and runtime-detected hardware CRC32C (`x86_64` SSE4.2 / `aarch64` ARMv8 CRC + Slicing-by-8 fallback).
@@ -15,18 +15,14 @@
 
 ### Security, Ecosystem & Observability
 - **Built-In Services:** PLAINTEXT (`:9092`), TLS/SSL (`:9093`), Confluent Schema Registry v1 (`:8081`), and Embedded Admin API + Web Console (`:8082`) with Chaos Fault Injection and deterministic state snapshots.
-- **Fail-Open OTLP/HTTP JSON Observability (`v0.3.0`, `v0.4.0`, `v0.7.0`):** Zero-dependency async OTLP log exporter and 27-metric OTLP metrics exporter compatible with OpenTelemetry collectors and Grafana Loki, with non-blocking hot paths and fail-open startup.
+- **Prometheus `/metrics`, Fail-Open OTLP & Upgraded Admin Console (`v0.3.0`, `v0.4.0`, `v0.7.0`, `v0.8.0`):** Native `/metrics` and `/_oxidemq/metrics` (Prometheus/OpenMetrics text + `?format=json`), zero-dependency async OTLP/HTTP JSON log exporter (Grafana Loki / OTel collectors) and 31-metric OTLP metrics exporter, plus a live zero-dependency dark-mode Web Console (`:8082`) surfacing throughput, S3 uploads/compactions/retention GC, `LogCache`/`BlockCache` hit rates & occupancy, per-partition watermarks, and consumer group members & lag.
 - **Verified 360-Second 2.5 GbE Endurance Benchmarks (`v0.6.1`, `v0.7.0`):** Sustained 6-minute overlapping producer/consumer soaks verified against kernel NIC counters and systemd cgroups, outperforming Apache Kafka `4.4.0` in both cold S3 streaming and live tailing + retention GC workloads with **426× smaller local disk footprint** and **0 restarts/OOMs**.
 
 ---
 
 ## Upcoming Roadmap
 
-### Next Up (`v0.8.0`) — Embedded Admin Console & `/_oxidemq/metrics`
-- Expose `/_oxidemq/metrics` (JSON + Prometheus/OpenMetrics text format) covering all broker throughput, S3 upload/compaction/retention GC, `LogCache`/`BlockCache` hit-rate, `Fetch` long-poll, WAL pruning, and process memory metrics.
-- Upgrade the zero-dependency embedded dark-mode Web Console (`:8082`) with live telemetry cards, cache efficiency bars, per-partition `log_start_offset` / `high_watermark` / depth views, and detailed consumer group members & partition lag tracking.
-
-### Kafka 4.x Protocol Modernization (`v0.9.0`)
+### Next Up (`v0.9.0`) — Kafka 4.x Protocol Modernization
 - **KIP-848 (`ConsumerGroupHeartbeat`, API key 68):** Native Kafka 4.x server-side consumer group protocol alongside existing Classic `JoinGroup`/`SyncGroup` support.
 - **KIP-227 Incremental Fetch Sessions (`Fetch` v7–v11):** Stateful incremental fetch sessions for high-efficiency polling across 100+ partition workloads.
 

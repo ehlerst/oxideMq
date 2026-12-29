@@ -945,7 +945,7 @@ impl OtlpMetric {
     }
 }
 
-fn read_process_rss_bytes() -> Option<u64> {
+pub(crate) fn read_process_rss_bytes() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix("VmRSS:") {
@@ -971,11 +971,12 @@ fn encode_otlp_metrics_payload(
 
     let snap = metrics.snapshot();
     let log_cache = cluster_state.log_cache();
+    let block_cache = cluster_state.block_cache();
     let uptime_secs = start_instant.elapsed().as_secs() as i64;
     let topic_count = cluster_state.topic_count() as i64;
     let partition_count = cluster_state.partition_count() as i64;
 
-    let mut metric_list = Vec::with_capacity(22);
+    let mut metric_list = Vec::with_capacity(32);
     // Gauges
     metric_list.push(OtlpMetric::gauge_i64(
         "oxidemq.broker.up",
@@ -1025,6 +1026,20 @@ fn encode_otlp_metrics_payload(
         "By",
         &now_nanos,
         log_cache.max_size_bytes() as i64,
+    ));
+    metric_list.push(OtlpMetric::gauge_i64(
+        "oxidemq.cache.block_bytes",
+        "Current Tier 2 BlockCache occupancy in bytes",
+        "By",
+        &now_nanos,
+        block_cache.current_size_bytes() as i64,
+    ));
+    metric_list.push(OtlpMetric::gauge_i64(
+        "oxidemq.cache.block_capacity",
+        "Configured Tier 2 BlockCache capacity in bytes",
+        "By",
+        &now_nanos,
+        block_cache.max_size_bytes() as i64,
     ));
     if let Some(rss_bytes) = read_process_rss_bytes() {
         metric_list.push(OtlpMetric::gauge_i64(
@@ -1188,6 +1203,22 @@ fn encode_otlp_metrics_payload(
         start_time_unix_nano,
         &now_nanos,
         log_cache.miss_count(),
+    ));
+    metric_list.push(OtlpMetric::counter_u64(
+        "oxidemq.cache.block_hits",
+        "Total Tier 2 BlockCache read hits",
+        "",
+        start_time_unix_nano,
+        &now_nanos,
+        block_cache.hit_count(),
+    ));
+    metric_list.push(OtlpMetric::counter_u64(
+        "oxidemq.cache.block_misses",
+        "Total Tier 2 BlockCache read misses",
+        "",
+        start_time_unix_nano,
+        &now_nanos,
+        block_cache.miss_count(),
     ));
 
     let payload = ExportMetricsServiceRequest {

@@ -3,20 +3,22 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>oxideMq - High-Performance Pure Rust Kafka Console</title>
+    <title>oxideMq — Pure Rust S3Stream Kafka Console</title>
     <style>
         :root {
-            --bg-primary: #0f172a;
-            --bg-secondary: #1e293b;
-            --bg-tertiary: #334155;
+            --bg-primary: #0b1120;
+            --bg-secondary: #111c32;
+            --bg-tertiary: #1e293b;
+            --bg-input: #090f1d;
             --text-primary: #f8fafc;
             --text-secondary: #94a3b8;
             --accent-cyan: #38bdf8;
+            --accent-orange: #f97316;
             --accent-purple: #a855f7;
             --accent-green: #22c55e;
             --accent-red: #ef4444;
             --accent-amber: #f59e0b;
-            --border-color: #334155;
+            --border-color: #1f2f4d;
             --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
         }
 
@@ -26,192 +28,371 @@
             color: var(--text-primary);
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
             line-height: 1.5;
-            padding: 24px;
+            padding: 20px 24px 40px;
+            max-width: 1560px;
+            margin: 0 auto;
         }
 
         header {
             display: flex;
             justify-content: space-between;
             align-items: center;
+            flex-wrap: wrap;
+            gap: 14px;
             border-bottom: 1px solid var(--border-color);
             padding-bottom: 16px;
-            margin-bottom: 24px;
+            margin-bottom: 20px;
         }
 
-        .logo-area { display: flex; align-items: center; gap: 12px; }
+        .logo-area { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+        .logo-dot {
+            width: 12px;
+            height: 12px;
+            border-radius: 9999px;
+            background: var(--accent-orange);
+            box-shadow: 0 0 12px rgba(249, 115, 22, 0.7);
+        }
         .logo-text { font-size: 24px; font-weight: 800; letter-spacing: -0.5px; }
         .logo-text span { color: var(--accent-cyan); }
-        .badge {
-            background: rgba(34, 197, 94, 0.15);
-            color: var(--accent-green);
-            padding: 4px 10px;
-            border-radius: 9999px;
+
+        .header-right {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            flex-wrap: wrap;
+            font-family: var(--font-mono);
             font-size: 12px;
-            font-weight: 600;
-            border: 1px solid rgba(34, 197, 94, 0.3);
+            color: var(--text-secondary);
         }
+
+        .badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            padding: 3px 10px;
+            border-radius: 9999px;
+            font-size: 11px;
+            font-weight: 600;
+            font-family: var(--font-mono);
+            border: 1px solid transparent;
+        }
+        .badge-green { background: rgba(34, 197, 94, 0.14); color: var(--accent-green); border-color: rgba(34, 197, 94, 0.3); }
+        .badge-cyan { background: rgba(56, 189, 248, 0.14); color: var(--accent-cyan); border-color: rgba(56, 189, 248, 0.3); }
+        .badge-amber { background: rgba(245, 158, 11, 0.14); color: var(--accent-amber); border-color: rgba(245, 158, 11, 0.3); }
+        .badge-red { background: rgba(239, 68, 68, 0.14); color: var(--accent-red); border-color: rgba(239, 68, 68, 0.3); }
+        .badge-purple { background: rgba(168, 85, 247, 0.14); color: var(--accent-purple); border-color: rgba(168, 85, 247, 0.3); }
+        .badge-slate { background: rgba(148, 163, 184, 0.14); color: var(--text-secondary); border-color: rgba(148, 163, 184, 0.3); }
+
+        .link-pill {
+            color: var(--accent-cyan);
+            text-decoration: none;
+            padding: 4px 10px;
+            border-radius: 6px;
+            border: 1px solid var(--border-color);
+            background: var(--bg-secondary);
+            font-family: var(--font-mono);
+            font-size: 12px;
+        }
+        .link-pill:hover { border-color: var(--accent-cyan); }
 
         .stats-grid {
             display: grid;
             grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-            gap: 16px;
-            margin-bottom: 24px;
+            gap: 14px;
+            margin-bottom: 20px;
         }
 
         .stat-card {
             background: var(--bg-secondary);
             border: 1px solid var(--border-color);
             border-radius: 10px;
-            padding: 18px;
+            padding: 16px;
         }
 
-        .stat-title { font-size: 13px; color: var(--text-secondary); text-transform: uppercase; font-weight: 600; margin-bottom: 6px; }
-        .stat-value { font-size: 28px; font-weight: 700; color: var(--text-primary); font-family: var(--font-mono); }
-        .stat-sub { font-size: 12px; color: var(--accent-cyan); margin-top: 4px; }
+        .stat-title { font-size: 11px; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.6px; font-weight: 700; margin-bottom: 6px; }
+        .stat-value { font-size: 26px; font-weight: 700; color: var(--text-primary); font-family: var(--font-mono); line-height: 1.2; }
+        .stat-sub { font-size: 12px; color: var(--text-secondary); margin-top: 6px; font-family: var(--font-mono); }
+        .stat-sub strong { color: var(--accent-cyan); }
 
         .main-grid {
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(480px, 1fr));
-            gap: 24px;
+            grid-template-columns: repeat(auto-fit, minmax(540px, 1fr));
+            gap: 20px;
         }
 
         .card {
             background: var(--bg-secondary);
             border: 1px solid var(--border-color);
             border-radius: 12px;
-            padding: 20px;
+            padding: 18px 20px;
         }
+        .card-full { grid-column: 1 / -1; }
 
         .card-header {
             display: flex;
             justify-content: space-between;
             align-items: center;
-            margin-bottom: 16px;
+            gap: 12px;
+            flex-wrap: wrap;
+            margin-bottom: 14px;
             border-bottom: 1px solid var(--border-color);
             padding-bottom: 10px;
         }
 
-        .card-title { font-size: 18px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+        .card-title { font-size: 16px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
 
-        table { width: 100%; border-collapse: collapse; font-size: 14px; font-family: var(--font-mono); }
-        th { text-align: left; padding: 10px 12px; color: var(--text-secondary); border-bottom: 1px solid var(--border-color); font-weight: 600; }
-        td { padding: 10px 12px; border-bottom: 1px solid rgba(51, 65, 85, 0.5); }
-        tr:hover { background: rgba(51, 65, 85, 0.3); }
+        .mini-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+            gap: 12px;
+        }
+        .mini-box {
+            background: var(--bg-primary);
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 12px;
+        }
+        .mini-label { font-size: 11px; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.4px; }
+        .mini-val { font-size: 20px; font-weight: 700; font-family: var(--font-mono); margin-top: 4px; }
+        .mini-meta { font-size: 11px; color: var(--text-secondary); font-family: var(--font-mono); margin-top: 2px; }
+
+        .cache-row { margin-bottom: 14px; }
+        .cache-row:last-child { margin-bottom: 0; }
+        .cache-header {
+            display: flex;
+            justify-content: space-between;
+            font-family: var(--font-mono);
+            font-size: 12px;
+            margin-bottom: 6px;
+        }
+        .bar-track {
+            width: 100%;
+            height: 10px;
+            background: var(--bg-primary);
+            border: 1px solid var(--border-color);
+            border-radius: 9999px;
+            overflow: hidden;
+        }
+        .bar-fill {
+            height: 100%;
+            background: linear-gradient(90deg, var(--accent-cyan), var(--accent-purple));
+            transition: width 0.3s ease;
+        }
+        .cache-meta {
+            display: flex;
+            justify-content: space-between;
+            font-family: var(--font-mono);
+            font-size: 11px;
+            color: var(--text-secondary);
+            margin-top: 5px;
+        }
+
+        .table-wrap { overflow-x: auto; }
+        table { width: 100%; border-collapse: collapse; font-size: 13px; font-family: var(--font-mono); }
+        th { text-align: left; padding: 9px 10px; color: var(--text-secondary); border-bottom: 1px solid var(--border-color); font-weight: 600; font-size: 12px; white-space: nowrap; }
+        td { padding: 9px 10px; border-bottom: 1px solid rgba(31, 47, 77, 0.7); vertical-align: top; }
+        tr:hover { background: rgba(56, 189, 248, 0.05); }
 
         .btn {
             background: var(--accent-cyan);
-            color: #000;
+            color: #04101f;
             border: none;
-            padding: 8px 14px;
+            padding: 7px 12px;
             border-radius: 6px;
             font-weight: 600;
-            font-size: 13px;
+            font-size: 12px;
             cursor: pointer;
-            transition: opacity 0.2s;
+            font-family: inherit;
         }
         .btn:hover { opacity: 0.9; }
         .btn-danger { background: var(--accent-red); color: #fff; }
         .btn-purple { background: var(--accent-purple); color: #fff; }
-        .btn-secondary { background: var(--bg-tertiary); color: var(--text-primary); }
+        .btn-secondary { background: var(--bg-tertiary); color: var(--text-primary); border: 1px solid var(--border-color); }
 
-        .form-row { display: flex; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
-        .form-group { display: flex; flex-direction: column; gap: 6px; flex: 1; min-width: 140px; }
-        label { font-size: 12px; color: var(--text-secondary); font-weight: 600; }
+        .form-row { display: flex; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
+        .form-group { display: flex; flex-direction: column; gap: 5px; flex: 1; min-width: 130px; }
+        label { font-size: 11px; color: var(--text-secondary); font-weight: 600; text-transform: uppercase; }
         input, select, textarea {
-            background: var(--bg-primary);
+            background: var(--bg-input);
             border: 1px solid var(--border-color);
             color: var(--text-primary);
-            padding: 8px 12px;
+            padding: 7px 10px;
             border-radius: 6px;
             font-family: var(--font-mono);
-            font-size: 13px;
+            font-size: 12px;
         }
         input:focus, select:focus, textarea:focus { outline: 1px solid var(--accent-cyan); }
-        textarea { width: 100%; height: 100px; resize: vertical; margin-top: 10px; }
+        textarea { width: 100%; height: 110px; resize: vertical; margin-top: 10px; }
+
+        .member-list { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+        .lag-details { margin-top: 6px; font-size: 11px; color: var(--text-secondary); }
+        .lag-details summary { cursor: pointer; color: var(--accent-cyan); }
+        .lag-subtable { margin-top: 6px; font-size: 11px; }
+        .lag-subtable td, .lag-subtable th { padding: 4px 8px; }
+
+        @media (max-width: 640px) {
+            .main-grid { grid-template-columns: 1fr; }
+        }
     </style>
 </head>
 <body>
     <header>
         <div class="logo-area">
+            <span class="logo-dot"></span>
             <div class="logo-text">oxide<span>Mq</span></div>
-            <span class="badge" id="status-badge">● ONLINE (0 JVM Overhead)</span>
-            <span class="badge" style="background: rgba(56, 189, 248, 0.15); color: var(--accent-cyan); border-color: rgba(56, 189, 248, 0.3);">Idle RSS &lt; 5 MiB</span>
+            <span class="badge badge-green" id="status-badge">ONLINE</span>
+            <span class="badge badge-cyan" id="version-badge">v0.8.0</span>
+            <span class="badge badge-slate" id="rss-badge">RSS: --</span>
+            <span class="badge badge-slate" id="uptime-badge">Uptime: --</span>
         </div>
-        <div style="font-family: var(--font-mono); font-size: 13px; color: var(--text-secondary);">
-            Cluster: <strong id="cluster-id" style="color: var(--text-primary);">oxide-1</strong> | 
-            Node: <strong id="node-id" style="color: var(--text-primary);">1</strong>
+        <div class="header-right">
+            <span>Cluster: <strong id="cluster-id" style="color: var(--text-primary);">--</strong></span>
+            <span>Node: <strong id="node-id" style="color: var(--text-primary);">--</strong></span>
+            <a class="link-pill" href="/_oxidemq/metrics" target="_blank" rel="noopener">Prometheus /metrics</a>
+            <a class="link-pill" href="/_oxidemq/metrics?format=json" target="_blank" rel="noopener">Metrics JSON</a>
+            <button class="btn btn-secondary" id="pause-btn" onclick="toggleAutoRefresh()">Pause (3s)</button>
+            <button class="btn" onclick="fetchStatus()">Refresh</button>
         </div>
     </header>
 
+    <!-- Top Live Telemetry KPIs -->
     <div class="stats-grid">
         <div class="stat-card">
-            <div class="stat-title">Partitions</div>
-            <div class="stat-value" id="stat-partitions">0</div>
-            <div class="stat-sub">S3Stream Backed</div>
+            <div class="stat-title">Produce Throughput</div>
+            <div class="stat-value" id="stat-produce-rate">0 B/s</div>
+            <div class="stat-sub">Total: <strong id="stat-produce-bytes">0 B</strong> · <span id="stat-produce-batches">0</span> batches · <span id="stat-produce-errors">0</span> err</div>
         </div>
         <div class="stat-card">
-            <div class="stat-title">Consumer Groups</div>
-            <div class="stat-value" id="stat-groups">0</div>
-            <div class="stat-sub">Active Coordinations</div>
+            <div class="stat-title">Fetch Throughput</div>
+            <div class="stat-value" id="stat-fetch-rate">0 B/s</div>
+            <div class="stat-sub">Total: <strong id="stat-fetch-bytes">0 B</strong> · <span id="stat-long-polls">0</span> long-polls</div>
         </div>
         <div class="stat-card">
-            <div class="stat-title">Active Chaos Rules</div>
-            <div class="stat-value" id="stat-chaos">0</div>
-            <div class="stat-sub">Deterministic Faults</div>
+            <div class="stat-title">Wire Requests &amp; Conns</div>
+            <div class="stat-value" id="stat-req-rate">0 req/s</div>
+            <div class="stat-sub">Active: <strong id="stat-conns-active">0</strong> · Accepted: <span id="stat-conns-total">0</span> · Total RPCs: <span id="stat-reqs-total">0</span></div>
         </div>
         <div class="stat-card">
-            <div class="stat-title">Cold Start Time</div>
-            <div class="stat-value" style="color: var(--accent-green);">&lt; 1 ms</div>
-            <div class="stat-sub">Sub-millisecond pure Rust</div>
+            <div class="stat-title">Topology &amp; Consumer Lag</div>
+            <div class="stat-value" id="stat-total-lag" style="color: var(--accent-green);">0</div>
+            <div class="stat-sub"><strong id="stat-topics">0</strong> topics · <strong id="stat-partitions">0</strong> parts · <strong id="stat-groups">0</strong> groups (<span id="stat-members">0</span> members)</div>
         </div>
     </div>
 
     <div class="main-grid">
-        <!-- Partitions Card -->
+        <!-- S3Stream Storage & Lifecycle Card -->
+        <div class="card">
+            <div class="card-header">
+                <div class="card-title">S3Stream &amp; WAL Lifecycle</div>
+                <span class="badge badge-cyan" id="s3-upload-rate">0 B/s upload</span>
+            </div>
+            <div class="mini-grid">
+                <div class="mini-box">
+                    <div class="mini-label">S3 Uploads</div>
+                    <div class="mini-val" id="s3-uploads">0</div>
+                    <div class="mini-meta" id="s3-upload-bytes">0 B · 0 err</div>
+                </div>
+                <div class="mini-box">
+                    <div class="mini-label">S3 Compactions</div>
+                    <div class="mini-val" id="s3-compactions">0</div>
+                    <div class="mini-meta">Merged objects</div>
+                </div>
+                <div class="mini-box">
+                    <div class="mini-label">Retention GC Expired</div>
+                    <div class="mini-val" id="s3-expired">0</div>
+                    <div class="mini-meta" id="s3-expired-bytes">0 B reclaimed</div>
+                </div>
+                <div class="mini-box">
+                    <div class="mini-label">WAL Segments Pruned</div>
+                    <div class="mini-val" id="wal-purged">0</div>
+                    <div class="mini-meta">Uploaded &amp; freed</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Dual-Tier Cache Efficiency Card -->
+        <div class="card">
+            <div class="card-header">
+                <div class="card-title">Dual-Tier Cache Efficiency</div>
+                <span class="badge badge-purple">32-Shard Log / 16-Shard Block</span>
+            </div>
+            <div class="cache-row">
+                <div class="cache-header">
+                    <span><strong>Tier 1 LogCache</strong> (Hot Tail)</span>
+                    <span id="log-cache-usage">0 B / 0 B (0%)</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill" id="log-cache-bar" style="width: 0%;"></div></div>
+                <div class="cache-meta">
+                    <span>Hit Rate: <strong id="log-cache-hitrate" style="color: var(--accent-green);">0.0%</strong></span>
+                    <span id="log-cache-hm">0 hits · 0 misses</span>
+                </div>
+            </div>
+            <div class="cache-row">
+                <div class="cache-header">
+                    <span><strong>Tier 2 BlockCache</strong> (Cold S3 Objects)</span>
+                    <span id="block-cache-usage">0 B / 0 B (0%)</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill" id="block-cache-bar" style="width: 0%; background: linear-gradient(90deg, var(--accent-orange), var(--accent-amber));"></div></div>
+                <div class="cache-meta">
+                    <span>Hit Rate: <strong id="block-cache-hitrate" style="color: var(--accent-green);">0.0%</strong></span>
+                    <span id="block-cache-hm">0 hits · 0 misses</span>
+                </div>
+            </div>
+        </div>
+
+        <!-- Topic Partitions Card -->
         <div class="card">
             <div class="card-header">
                 <div class="card-title">Topic Partitions</div>
-                <button class="btn btn-secondary" onclick="fetchStatus()">Refresh</button>
+                <input type="text" id="topic-filter" placeholder="Filter topic..." oninput="renderPartitions()" style="width: 190px;">
             </div>
-            <table>
-                <thead>
-                    <tr>
-                        <th>Topic</th>
-                        <th>Partition</th>
-                        <th>High Watermark</th>
-                        <th>Log Start</th>
-                    </tr>
-                </thead>
-                <tbody id="partitions-tbody">
-                    <tr><td colspan="4" style="text-align: center; color: var(--text-secondary);">No partitions active yet</td></tr>
-                </tbody>
-            </table>
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Topic</th>
+                            <th>Part</th>
+                            <th>Stream</th>
+                            <th>Log Start</th>
+                            <th>High Watermark</th>
+                            <th>Retained</th>
+                        </tr>
+                    </thead>
+                    <tbody id="partitions-tbody">
+                        <tr><td colspan="6" style="text-align: center; color: var(--text-secondary);">No partitions active yet</td></tr>
+                    </tbody>
+                </table>
+            </div>
         </div>
 
-        <!-- Consumer Groups Card -->
+        <!-- Consumer Groups & Lag Card -->
         <div class="card">
             <div class="card-header">
-                <div class="card-title">Consumer Groups</div>
+                <div class="card-title">Consumer Groups &amp; Lag</div>
+                <span class="badge badge-slate" id="groups-summary">0 groups</span>
             </div>
-            <table>
-                <thead>
-                    <tr>
-                        <th>Group ID</th>
-                        <th>State</th>
-                        <th>Generation</th>
-                        <th>Offsets Committed</th>
-                    </tr>
-                </thead>
-                <tbody id="groups-tbody">
-                    <tr><td colspan="4" style="text-align: center; color: var(--text-secondary);">No consumer groups active</td></tr>
-                </tbody>
-            </table>
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Group ID</th>
+                            <th>State</th>
+                            <th>Gen</th>
+                            <th>Members</th>
+                            <th>Total Lag</th>
+                        </tr>
+                    </thead>
+                    <tbody id="groups-tbody">
+                        <tr><td colspan="5" style="text-align: center; color: var(--text-secondary);">No consumer groups active</td></tr>
+                    </tbody>
+                </table>
+            </div>
         </div>
 
         <!-- Chaos Engine Card -->
         <div class="card">
             <div class="card-header">
-                <div class="card-title">Chaos Engine (Fault Injection)</div>
+                <div class="card-title">Chaos Engine <span class="badge badge-slate" id="stat-chaos">0 rules</span></div>
                 <button class="btn btn-danger" onclick="clearChaos()">Clear All Rules</button>
             </div>
             <div class="form-row">
@@ -229,29 +410,30 @@
                     </select>
                 </div>
                 <div class="form-group">
-                    <label>Injected Latency (ms)</label>
+                    <label>Latency (ms)</label>
                     <input type="number" id="chaos-latency" value="0" min="0">
                 </div>
                 <div class="form-group">
-                    <label>Error Rate (0.0 - 1.0)</label>
+                    <label>Error Prob (0-1)</label>
                     <input type="number" id="chaos-error-prob" value="0.0" step="0.1" min="0" max="1">
                 </div>
             </div>
-            <button class="btn btn-purple" style="margin-bottom: 16px;" onclick="addChaosRule()">Inject Chaos Rule</button>
-
-            <table>
-                <thead>
-                    <tr>
-                        <th>Rule ID</th>
-                        <th>Target</th>
-                        <th>Latency</th>
-                        <th>Error Rate</th>
-                    </tr>
-                </thead>
-                <tbody id="chaos-tbody">
-                    <tr><td colspan="4" style="text-align: center; color: var(--text-secondary);">No active fault injection rules</td></tr>
-                </tbody>
-            </table>
+            <button class="btn btn-purple" style="margin-bottom: 14px;" onclick="addChaosRule()">Inject Chaos Rule</button>
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Rule ID</th>
+                            <th>Target</th>
+                            <th>Latency</th>
+                            <th>Error Rate</th>
+                        </tr>
+                    </thead>
+                    <tbody id="chaos-tbody">
+                        <tr><td colspan="4" style="text-align: center; color: var(--text-secondary);">No active fault injection rules</td></tr>
+                    </tbody>
+                </table>
+            </div>
         </div>
 
         <!-- Deterministic State Management Card -->
@@ -259,58 +441,229 @@
             <div class="card-header">
                 <div class="card-title">Deterministic State API</div>
                 <div style="display: flex; gap: 8px;">
-                    <button class="btn" onclick="dumpState()">Dump State JSON</button>
+                    <button class="btn" onclick="dumpState()">Dump Snapshot</button>
                     <button class="btn btn-danger" onclick="resetState()">Reset State</button>
                 </div>
             </div>
-            <p style="font-size: 13px; color: var(--text-secondary);">
-                Export or restore full cluster metadata, stream mappings, and consumer offsets instantly for deterministic replay.
+            <p style="font-size: 12px; color: var(--text-secondary);">
+                Export or restore full cluster topology, stream mappings, and committed consumer offsets for deterministic replay.
             </p>
-            <textarea id="state-dump-area" placeholder="Click 'Dump State JSON' to capture snapshot or paste snapshot JSON here to restore..."></textarea>
+            <textarea id="state-dump-area" placeholder="Click 'Dump Snapshot' to inspect state JSON or paste a snapshot here to restore..."></textarea>
             <button class="btn btn-secondary" style="margin-top: 8px;" onclick="loadState()">Apply Snapshot JSON</button>
         </div>
     </div>
 
     <script>
+        let autoRefresh = true;
+        let lastSample = null;
+        let cachedPartitions = [];
+
+        function escapeHtml(str) {
+            return String(str ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        function formatBytes(bytes) {
+            const n = Number(bytes || 0);
+            if (n < 1024) return `${n} B`;
+            const units = ['KiB', 'MiB', 'GiB', 'TiB'];
+            let val = n / 1024;
+            let idx = 0;
+            while (val >= 1024 && idx < units.length - 1) {
+                val /= 1024;
+                idx++;
+            }
+            return `${val.toFixed(val >= 100 ? 1 : 2)} ${units[idx]}`;
+        }
+
+        function formatNum(n) {
+            return Number(n || 0).toLocaleString();
+        }
+
+        function formatUptime(secs) {
+            const s = Number(secs || 0);
+            const d = Math.floor(s / 86400);
+            const h = Math.floor((s % 86400) / 3600);
+            const m = Math.floor((s % 3600) / 60);
+            const rem = s % 60;
+            if (d > 0) return `${d}d ${h}h ${m}m`;
+            if (h > 0) return `${h}h ${m}m ${rem}s`;
+            if (m > 0) return `${m}m ${rem}s`;
+            return `${rem}s`;
+        }
+
+        function groupStateClass(state) {
+            if (state === 'Stable') return 'badge-green';
+            if (state === 'PreparingRebalance' || state === 'CompletingRebalance') return 'badge-amber';
+            if (state === 'Dead') return 'badge-red';
+            return 'badge-slate';
+        }
+
+        function updateCacheBar(prefix, cache) {
+            const used = cache?.used_bytes || 0;
+            const cap = cache?.capacity_bytes || 0;
+            const pct = cap > 0 ? Math.min(100, (used / cap) * 100) : 0;
+            const hitRatio = ((cache?.hit_ratio || 0) * 100).toFixed(1);
+            document.getElementById(`${prefix}-usage`).innerText = `${formatBytes(used)} / ${formatBytes(cap)} (${pct.toFixed(1)}%)`;
+            document.getElementById(`${prefix}-bar`).style.width = `${pct.toFixed(1)}%`;
+            document.getElementById(`${prefix}-hitrate`).innerText = `${hitRatio}%`;
+            document.getElementById(`${prefix}-hm`).innerText = `${formatNum(cache?.hits)} hits · ${formatNum(cache?.misses)} misses`;
+        }
+
+        function renderPartitions() {
+            const filter = (document.getElementById('topic-filter').value || '').trim().toLowerCase();
+            const list = filter
+                ? cachedPartitions.filter(p => p.topic.toLowerCase().includes(filter))
+                : cachedPartitions;
+            const pTbody = document.getElementById('partitions-tbody');
+            if (list.length > 0) {
+                pTbody.innerHTML = list.map(p => `
+                    <tr>
+                        <td><strong>${escapeHtml(p.topic)}</strong></td>
+                        <td>${p.partition}</td>
+                        <td style="color: var(--text-secondary);">#${p.stream_id}</td>
+                        <td>${formatNum(p.log_start_offset)}</td>
+                        <td style="color: var(--accent-cyan); font-weight: bold;">${formatNum(p.high_watermark)}</td>
+                        <td>${formatNum(p.retained_records)}</td>
+                    </tr>
+                `).join('');
+            } else {
+                pTbody.innerHTML = '<tr><td colspan="6" style="text-align: center; color: var(--text-secondary);">No matching partitions</td></tr>';
+            }
+        }
+
+        function renderConsumerGroups(groups) {
+            const gTbody = document.getElementById('groups-tbody');
+            document.getElementById('groups-summary').innerText = `${groups.length} group${groups.length === 1 ? '' : 's'}`;
+            if (groups.length === 0) {
+                gTbody.innerHTML = '<tr><td colspan="5" style="text-align: center; color: var(--text-secondary);">No consumer groups active</td></tr>';
+                return;
+            }
+            gTbody.innerHTML = groups.map(g => {
+                const lagColor = g.total_lag === 0 ? 'var(--accent-green)' : (g.total_lag > 10000 ? 'var(--accent-red)' : 'var(--accent-amber)');
+                const memberBadges = (g.members || []).map(m =>
+                    `<span class="badge badge-slate" title="${escapeHtml(m.member_id)}">${escapeHtml(m.client_id || m.member_id)}@${escapeHtml(m.client_host)}</span>`
+                ).join('');
+                const lagDetails = (g.partition_lags && g.partition_lags.length > 0)
+                    ? `<details class="lag-details">
+                           <summary>${g.partition_lags.length} committed partition${g.partition_lags.length === 1 ? '' : 's'}</summary>
+                           <table class="lag-subtable">
+                               <thead><tr><th>Partition</th><th>Committed</th><th>HWM</th><th>Lag</th></tr></thead>
+                               <tbody>
+                                   ${g.partition_lags.map(pl => `
+                                       <tr>
+                                           <td>${escapeHtml(pl.topic)}:${pl.partition}</td>
+                                           <td>${formatNum(pl.committed_offset)}</td>
+                                           <td>${formatNum(pl.high_watermark)}</td>
+                                           <td style="color: ${pl.lag > 0 ? 'var(--accent-amber)' : 'var(--accent-green)'};">${formatNum(pl.lag)}</td>
+                                       </tr>
+                                   `).join('')}
+                               </tbody>
+                           </table>
+                       </details>`
+                    : '';
+                return `
+                    <tr>
+                        <td>
+                            <strong>${escapeHtml(g.group_id)}</strong>
+                            ${g.protocol_name ? `<div style="font-size: 11px; color: var(--text-secondary);">${escapeHtml(g.protocol_type)} / ${escapeHtml(g.protocol_name)}</div>` : ''}
+                            ${lagDetails}
+                        </td>
+                        <td><span class="badge ${groupStateClass(g.state)}">${escapeHtml(g.state)}</span></td>
+                        <td>${g.generation_id}</td>
+                        <td>
+                            <div>${g.member_count} active</div>
+                            ${memberBadges ? `<div class="member-list">${memberBadges}</div>` : ''}
+                        </td>
+                        <td style="color: ${lagColor}; font-weight: bold;">${formatNum(g.total_lag)}</td>
+                    </tr>
+                `;
+            }).join('');
+        }
+
         async function fetchStatus() {
+            const statusBadge = document.getElementById('status-badge');
             try {
                 const res = await fetch('/_oxidemq/status');
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
                 const data = await res.json();
+                const m = data.metrics || {};
+                const nowMs = Date.now();
+
+                statusBadge.className = 'badge badge-green';
+                statusBadge.innerText = 'ONLINE';
+                document.getElementById('version-badge').innerText = `v${data.version || '0.8.0'}`;
                 document.getElementById('cluster-id').innerText = data.cluster_id || 'oxide-1';
-                document.getElementById('node-id').innerText = data.node_id || '1';
-                document.getElementById('stat-partitions').innerText = data.partitions ? data.partitions.length : 0;
-                document.getElementById('stat-groups').innerText = data.consumer_groups ? data.consumer_groups.length : 0;
+                document.getElementById('node-id').innerText = data.node_id ?? 1;
+                document.getElementById('uptime-badge').innerText = `Uptime: ${formatUptime(data.uptime_secs)}`;
+                document.getElementById('rss-badge').innerText = data.process_rss_bytes != null
+                    ? `RSS: ${formatBytes(data.process_rss_bytes)}`
+                    : 'RSS: n/a';
 
-                const pTbody = document.getElementById('partitions-tbody');
-                if (data.partitions && data.partitions.length > 0) {
-                    pTbody.innerHTML = data.partitions.map(p => `
-                        <tr>
-                            <td><strong>${p.topic}</strong></td>
-                            <td>${p.partition}</td>
-                            <td style="color: var(--accent-cyan); font-weight: bold;">${p.high_watermark}</td>
-                            <td>${p.log_start_offset}</td>
-                        </tr>
-                    `).join('');
-                } else {
-                    pTbody.innerHTML = '<tr><td colspan="4" style="text-align: center; color: var(--text-secondary);">No partitions active yet</td></tr>';
+                // Compute live rates from counter deltas
+                if (lastSample && nowMs > lastSample.ts) {
+                    const dt = (nowMs - lastSample.ts) / 1000;
+                    const prodBps = Math.max(0, (m.produce_bytes_total || 0) - lastSample.prodBytes) / dt;
+                    const fetchBps = Math.max(0, (m.fetch_bytes_total || 0) - lastSample.fetchBytes) / dt;
+                    const reqPs = Math.max(0, (m.requests_total || 0) - lastSample.reqs) / dt;
+                    const s3Bps = Math.max(0, (m.s3_upload_bytes_total || 0) - lastSample.s3Bytes) / dt;
+                    document.getElementById('stat-produce-rate').innerText = `${formatBytes(prodBps)}/s`;
+                    document.getElementById('stat-fetch-rate').innerText = `${formatBytes(fetchBps)}/s`;
+                    document.getElementById('stat-req-rate').innerText = `${reqPs >= 100 ? Math.round(reqPs).toLocaleString() : reqPs.toFixed(1)} req/s`;
+                    document.getElementById('s3-upload-rate').innerText = `${formatBytes(s3Bps)}/s upload`;
                 }
+                lastSample = {
+                    ts: nowMs,
+                    prodBytes: m.produce_bytes_total || 0,
+                    fetchBytes: m.fetch_bytes_total || 0,
+                    reqs: m.requests_total || 0,
+                    s3Bytes: m.s3_upload_bytes_total || 0,
+                };
 
-                const gTbody = document.getElementById('groups-tbody');
-                if (data.consumer_groups && data.consumer_groups.length > 0) {
-                    gTbody.innerHTML = data.consumer_groups.map(g => `
-                        <tr>
-                            <td><strong>${g.group_id}</strong></td>
-                            <td><span class="badge" style="background: rgba(56, 189, 248, 0.15); color: var(--accent-cyan);">${g.state}</span></td>
-                            <td>${g.generation_id}</td>
-                            <td>${Object.keys(g.offsets || {}).length} partitions</td>
-                        </tr>
-                    `).join('');
-                } else {
-                    gTbody.innerHTML = '<tr><td colspan="4" style="text-align: center; color: var(--text-secondary);">No consumer groups active</td></tr>';
-                }
+                // Totals & topology
+                document.getElementById('stat-produce-bytes').innerText = formatBytes(m.produce_bytes_total);
+                document.getElementById('stat-produce-batches').innerText = formatNum(m.produce_batches_total);
+                document.getElementById('stat-produce-errors').innerText = formatNum(m.produce_errors_total);
+                document.getElementById('stat-fetch-bytes').innerText = formatBytes(m.fetch_bytes_total);
+                document.getElementById('stat-long-polls').innerText = formatNum(m.fetch_long_polls_total);
+                document.getElementById('stat-conns-active').innerText = formatNum(m.connections_active);
+                document.getElementById('stat-conns-total').innerText = formatNum(m.connections_total);
+                document.getElementById('stat-reqs-total').innerText = formatNum(m.requests_total);
+
+                const totalLag = m.consumer_total_lag || 0;
+                const lagEl = document.getElementById('stat-total-lag');
+                lagEl.innerText = formatNum(totalLag);
+                lagEl.style.color = totalLag === 0 ? 'var(--accent-green)' : (totalLag > 10000 ? 'var(--accent-red)' : 'var(--accent-amber)');
+                document.getElementById('stat-topics').innerText = formatNum(data.topics_count);
+                document.getElementById('stat-partitions').innerText = formatNum((data.partitions || []).length);
+                document.getElementById('stat-groups').innerText = formatNum((data.consumer_groups || []).length);
+                document.getElementById('stat-members').innerText = formatNum(m.consumer_group_members);
+
+                // S3 & WAL lifecycle
+                document.getElementById('s3-uploads').innerText = formatNum(m.s3_uploads_total);
+                document.getElementById('s3-upload-bytes').innerText = `${formatBytes(m.s3_upload_bytes_total)} · ${formatNum(m.s3_upload_errors_total)} err`;
+                document.getElementById('s3-compactions').innerText = formatNum(m.s3_compactions_total);
+                document.getElementById('s3-expired').innerText = formatNum(m.s3_objects_expired_total);
+                document.getElementById('s3-expired-bytes').innerText = `${formatBytes(m.s3_bytes_expired_total)} reclaimed`;
+                document.getElementById('wal-purged').innerText = formatNum(m.wal_segments_purged_total);
+
+                // Dual-tier caches
+                updateCacheBar('log-cache', m.log_cache);
+                updateCacheBar('block-cache', m.block_cache);
+
+                // Tables
+                cachedPartitions = data.partitions || [];
+                renderPartitions();
+                renderConsumerGroups(data.consumer_groups || []);
 
                 fetchChaosRules();
             } catch (e) {
+                statusBadge.className = 'badge badge-red';
+                statusBadge.innerText = 'OFFLINE';
                 console.error("Failed to fetch broker status:", e);
             }
         }
@@ -319,13 +672,15 @@
             try {
                 const res = await fetch('/_oxidemq/chaos/rules');
                 const rules = await res.json();
-                document.getElementById('stat-chaos').innerText = rules.length;
+                const badge = document.getElementById('stat-chaos');
+                badge.innerText = `${rules.length} rule${rules.length === 1 ? '' : 's'}`;
+                badge.className = rules.length > 0 ? 'badge badge-red' : 'badge badge-slate';
                 const cTbody = document.getElementById('chaos-tbody');
                 if (rules.length > 0) {
                     cTbody.innerHTML = rules.map(r => `
                         <tr>
-                            <td><strong>${r.id}</strong></td>
-                            <td><span class="badge" style="background: rgba(168, 85, 247, 0.15); color: var(--accent-purple);">${r.target}</span></td>
+                            <td><strong>${escapeHtml(r.id)}</strong></td>
+                            <td><span class="badge badge-purple">${escapeHtml(r.target)}</span></td>
                             <td>${r.latency_ms} ms</td>
                             <td style="color: ${r.error_probability > 0 ? 'var(--accent-red)' : 'var(--text-primary)'};">${(r.error_probability * 100).toFixed(0)}%</td>
                         </tr>
@@ -388,9 +743,15 @@
             }
         }
 
-        // Initialize & poll every 3 seconds
+        function toggleAutoRefresh() {
+            autoRefresh = !autoRefresh;
+            document.getElementById('pause-btn').innerText = autoRefresh ? 'Pause (3s)' : 'Resume (3s)';
+        }
+
         fetchStatus();
-        setInterval(fetchStatus, 3000);
+        setInterval(() => {
+            if (autoRefresh) fetchStatus();
+        }, 3000);
     </script>
 </body>
 </html>
