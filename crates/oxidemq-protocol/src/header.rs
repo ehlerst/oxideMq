@@ -41,8 +41,8 @@ impl RequestHeader {
         let correlation_id = src.get_i32();
         let client_id = KafkaDecoder::read_string(src)?;
 
-        if api_key == ApiKey::ApiVersions && api_version >= 3 && src.has_remaining() {
-            let _tag_count = KafkaDecoder::read_unsigned_varint(src)?;
+        if api_key.is_flexible_version(api_version) && src.has_remaining() {
+            KafkaDecoder::skip_tagged_fields(src)?;
         }
 
         Ok(Self {
@@ -59,6 +59,9 @@ impl RequestHeader {
         dst.put_i16(self.api_version);
         dst.put_i32(self.correlation_id);
         KafkaEncoder::write_string(dst, self.client_id.as_deref());
+        if self.api_key.is_flexible_version(self.api_version) {
+            KafkaEncoder::write_empty_tagged_fields(dst);
+        }
     }
 }
 
@@ -85,6 +88,25 @@ impl ResponseHeader {
     #[optimize(speed)]
     pub fn encode(&self, dst: &mut BytesMut) {
         dst.put_i32(self.correlation_id);
+    }
+
+    /// Encodes ResponseHeader v0 or v1 (appending an empty tagged-fields buffer for flexible APIs).
+    #[optimize(speed)]
+    pub fn encode_for(&self, dst: &mut BytesMut, api_key: ApiKey, api_version: i16) {
+        dst.put_i32(self.correlation_id);
+        if api_key.uses_flexible_response_header(api_version) {
+            KafkaEncoder::write_empty_tagged_fields(dst);
+        }
+    }
+
+    /// Decodes ResponseHeader v0 or v1 (skipping tagged fields for flexible APIs).
+    #[optimize(speed)]
+    pub fn decode_for(src: &mut Bytes, api_key: ApiKey, api_version: i16) -> Result<Self> {
+        let hdr = Self::decode(src)?;
+        if api_key.uses_flexible_response_header(api_version) && src.has_remaining() {
+            KafkaDecoder::skip_tagged_fields(src)?;
+        }
+        Ok(hdr)
     }
 }
 

@@ -1,6 +1,7 @@
 use crate::acl::AclAuthorizer;
 use crate::chaos::{ChaosEngine, FaultTarget};
 use crate::coordinator::GroupCoordinator;
+use crate::fetch_session::{FetchPartitionOutcome, FetchSessionCache, PreparedFetchSession};
 use crate::metrics::BrokerMetrics;
 use crate::router::ClusterState;
 use crate::sasl::{ConnectionAuthState, SaslAuthenticator, SaslMechanism, ScramServerSession};
@@ -14,16 +15,17 @@ use oxidemq_protocol::messages::{
     AclCreationResult, AddOffsetsToTxnRequest, AddOffsetsToTxnResponse,
     AddPartitionsToTxnPartitionResult, AddPartitionsToTxnRequest, AddPartitionsToTxnResponse,
     AddPartitionsToTxnTopicResult, AlterConfigsRequest, AlterConfigsResourceResponse,
-    AlterConfigsResponse, ApiVersionsRequest, ApiVersionsResponse, ControlledShutdownRequest,
-    ControlledShutdownResponse, CreatableTopicResult, CreateAclsRequest, CreateAclsResponse,
-    CreatePartitionsRequest, CreatePartitionsResponse, CreatePartitionsTopicResult,
-    CreateTopicsRequest, CreateTopicsResponse, DeletableGroupResult, DeletableTopicResult,
-    DeleteAclsFilterResult, DeleteAclsRequest, DeleteAclsResponse, DeleteGroupsRequest,
-    DeleteGroupsResponse, DeleteRecordsPartitionResult, DeleteRecordsRequest,
-    DeleteRecordsResponse, DeleteRecordsTopicResult, DeleteTopicsRequest, DeleteTopicsResponse,
-    DescribeAclsRequest, DescribeAclsResponse, DescribeConfigsRequest, DescribeConfigsResponse,
-    DescribeConfigsResult, DescribeGroupsRequest, DescribeGroupsResponse, EndTxnRequest,
-    EndTxnResponse, FetchPartitionResponse, FetchRequest, FetchResponse, FetchTopicResponse,
+    AlterConfigsResponse, ApiVersionsRequest, ApiVersionsResponse, ConsumerGroupHeartbeatRequest,
+    ConsumerGroupHeartbeatResponse, ControlledShutdownRequest, ControlledShutdownResponse,
+    CreatableTopicResult, CreateAclsRequest, CreateAclsResponse, CreatePartitionsRequest,
+    CreatePartitionsResponse, CreatePartitionsTopicResult, CreateTopicsRequest,
+    CreateTopicsResponse, DeletableGroupResult, DeletableTopicResult, DeleteAclsFilterResult,
+    DeleteAclsRequest, DeleteAclsResponse, DeleteGroupsRequest, DeleteGroupsResponse,
+    DeleteRecordsPartitionResult, DeleteRecordsRequest, DeleteRecordsResponse,
+    DeleteRecordsTopicResult, DeleteTopicsRequest, DeleteTopicsResponse, DescribeAclsRequest,
+    DescribeAclsResponse, DescribeConfigsRequest, DescribeConfigsResponse, DescribeConfigsResult,
+    DescribeGroupsRequest, DescribeGroupsResponse, EndTxnRequest, EndTxnResponse,
+    FetchPartitionResponse, FetchRequest, FetchResponse, FetchTopicResponse,
     FindCoordinatorRequest, FindCoordinatorResponse, HeartbeatRequest, HeartbeatResponse,
     InitProducerIdRequest, InitProducerIdResponse, JoinGroupRequest, JoinGroupResponse,
     LeaderAndIsrRequest, LeaderAndIsrResponse, LeaveGroupMemberResponse, LeaveGroupRequest,
@@ -187,6 +189,7 @@ pub struct BrokerEngine {
     authorizer: Arc<AclAuthorizer>,
     chaos: Arc<ChaosEngine>,
     metrics: Arc<BrokerMetrics>,
+    fetch_sessions: Arc<FetchSessionCache>,
     enable_schema_validation: bool,
 }
 
@@ -201,8 +204,13 @@ impl BrokerEngine {
             authorizer: Arc::new(AclAuthorizer::default()),
             chaos: Arc::new(ChaosEngine::new()),
             metrics: Arc::new(BrokerMetrics::new()),
+            fetch_sessions: Arc::new(FetchSessionCache::new()),
             enable_schema_validation: false,
         }
+    }
+
+    pub fn fetch_sessions(&self) -> &Arc<FetchSessionCache> {
+        &self.fetch_sessions
     }
 
     pub fn with_metrics(mut self, metrics: Arc<BrokerMetrics>) -> Self {
@@ -309,7 +317,7 @@ impl BrokerEngine {
     ) -> Result<()> {
         self.metrics.record_request();
         let resp_header = ResponseHeader::new(header.correlation_id);
-        resp_header.encode(out);
+        resp_header.encode_for(out, header.api_key, header.api_version);
 
         // Security check: if SASL is required and connection is not authenticated, reject non-auth requests
         if self.authenticator.is_sasl_required()
@@ -472,18 +480,21 @@ impl BrokerEngine {
             }
             ApiKey::Metadata => {
                 let req = MetadataRequest::decode(body, header.api_version)?;
-                let mut resp = self.cluster_state.build_metadata_with_auto_create(
+                let mut resp = self.cluster_state.build_metadata_for_request(
                     req.topics.as_deref(),
+                    &req.topic_ids,
                     req.allow_auto_topic_creation,
                 );
                 for topic in &mut resp.topics {
-                    if !self.authorizer.authorize(
-                        principal,
-                        client_host,
-                        AclResourceType::Topic,
-                        &topic.name,
-                        AclOperation::Describe,
-                    ) {
+                    if !topic.name.is_empty()
+                        && !self.authorizer.authorize(
+                            principal,
+                            client_host,
+                            AclResourceType::Topic,
+                            &topic.name,
+                            AclOperation::Describe,
+                        )
+                    {
                         topic.error_code = KafkaErrorCode::TopicAuthorizationFailed;
                         topic.partitions.clear();
                     }
@@ -807,12 +818,36 @@ impl BrokerEngine {
             }
             ApiKey::Fetch => {
                 let req = FetchRequest::decode(body, header.api_version)?;
-                let mut topic_responses = Vec::with_capacity(req.topics.len());
+                let (session_id, is_incremental, effective_topics) =
+                    match self.fetch_sessions.prepare(header.api_version, &req) {
+                        PreparedFetchSession::Error(err_code) => {
+                            self.metrics.record_fetch(0, 1);
+                            let resp = FetchResponse {
+                                throttle_time_ms: 0,
+                                error_code: err_code,
+                                session_id: 0,
+                                responses: Vec::new(),
+                            };
+                            resp.encode(out, header.api_version);
+                            return Ok(());
+                        }
+                        PreparedFetchSession::Execute {
+                            session_id,
+                            is_incremental,
+                            topics,
+                        } => (session_id, is_incremental, topics),
+                    };
+                if is_incremental {
+                    self.metrics.record_fetch_incremental();
+                }
+
+                let mut topic_responses = Vec::with_capacity(effective_topics.len());
+                let mut log_starts: Vec<Vec<i64>> = Vec::with_capacity(effective_topics.len());
                 let fault = self.chaos.check_fault(FaultTarget::Fetch);
                 let mut fetch_bytes: u64 = 0;
                 let mut fetch_errors: u64 = 0;
 
-                for t in req.topics {
+                for t in effective_topics {
                     let is_topic_authorized = self.authorizer.authorize(
                         principal,
                         client_host,
@@ -821,9 +856,11 @@ impl BrokerEngine {
                         AclOperation::Read,
                     );
                     let mut part_responses = Vec::with_capacity(t.partitions.len());
+                    let mut part_log_starts = Vec::with_capacity(t.partitions.len());
                     for p in t.partitions {
                         if !is_topic_authorized {
                             fetch_errors += 1;
+                            part_log_starts.push(-1);
                             part_responses.push(FetchPartitionResponse {
                                 partition_index: p.partition,
                                 error_code: KafkaErrorCode::TopicAuthorizationFailed,
@@ -930,6 +967,8 @@ impl BrokerEngine {
                         fetch_bytes += records_bytes.len() as u64;
                         let hw = partition.high_watermark();
                         let lso = partition.last_stable_offset();
+                        let start_off = partition.log_start_offset();
+                        part_log_starts.push(start_off);
                         let mut resp_part = FetchPartitionResponse {
                             partition_index: p.partition,
                             error_code: err,
@@ -943,10 +982,49 @@ impl BrokerEngine {
                         part_responses.push(resp_part);
                     }
 
+                    log_starts.push(part_log_starts);
                     topic_responses.push(FetchTopicResponse {
                         topic: t.topic,
                         partitions: part_responses,
                     });
+                }
+
+                if session_id > 0 {
+                    let mut outcomes: Vec<(&str, i32, FetchPartitionOutcome)> = Vec::new();
+                    for (t_idx, tr) in topic_responses.iter().enumerate() {
+                        for (p_idx, pr) in tr.partitions.iter().enumerate() {
+                            outcomes.push((
+                                tr.topic.as_str(),
+                                pr.partition_index,
+                                FetchPartitionOutcome {
+                                    has_records: !pr.records.is_empty(),
+                                    high_watermark: pr.high_watermark,
+                                    last_stable_offset: pr.last_stable_offset,
+                                    log_start_offset: log_starts[t_idx][p_idx],
+                                    error_code: pr.error_code,
+                                },
+                            ));
+                        }
+                    }
+                    let mask = self.fetch_sessions.record_and_filter(
+                        session_id,
+                        is_incremental,
+                        &outcomes,
+                    );
+                    if is_incremental {
+                        let mut m_idx = 0usize;
+                        for tr in &mut topic_responses {
+                            let mut kept = Vec::with_capacity(tr.partitions.len());
+                            for pr in tr.partitions.drain(..) {
+                                if mask[m_idx] {
+                                    kept.push(pr);
+                                }
+                                m_idx += 1;
+                            }
+                            tr.partitions = kept;
+                        }
+                        topic_responses.retain(|tr| !tr.partitions.is_empty());
+                    }
                 }
 
                 self.metrics.record_fetch(fetch_bytes, fetch_errors);
@@ -954,6 +1032,7 @@ impl BrokerEngine {
                 let resp = FetchResponse {
                     responses: topic_responses,
                     error_code: KafkaErrorCode::None,
+                    session_id,
                     throttle_time_ms: 0,
                 };
                 resp.encode(out, header.api_version);
@@ -2153,6 +2232,40 @@ impl BrokerEngine {
                 };
                 resp.encode(out, header.api_version);
             }
+            ApiKey::ConsumerGroupHeartbeat => {
+                let req = ConsumerGroupHeartbeatRequest::decode(body, header.api_version)?;
+                let is_authorized = self.authorizer.authorize(
+                    principal,
+                    client_host,
+                    AclResourceType::Group,
+                    &req.group_id,
+                    AclOperation::Read,
+                );
+                let resp = if !is_authorized {
+                    ConsumerGroupHeartbeatResponse {
+                        throttle_time_ms: 0,
+                        error_code: KafkaErrorCode::GroupAuthorizationFailed,
+                        error_message: Some("Group authorization failed".into()),
+                        member_id: if req.member_id.is_empty() {
+                            None
+                        } else {
+                            Some(req.member_id)
+                        },
+                        member_epoch: req.member_epoch,
+                        heartbeat_interval_ms: 1_000,
+                        assignment: None,
+                    }
+                } else {
+                    let client_id = header.client_id.as_deref().unwrap_or("");
+                    self.coordinator.handle_consumer_group_heartbeat(
+                        &req,
+                        &self.cluster_state,
+                        client_id,
+                        client_host,
+                    )
+                };
+                resp.encode(out, header.api_version);
+            }
         }
 
         Ok(())
@@ -2235,6 +2348,38 @@ impl BrokerEngine {
         let principal = session.principal().unwrap_or("ANONYMOUS");
         let client_host = "*";
         let req = FetchRequest::decode(&mut frame, header.api_version)?;
+
+        let (session_id, is_incremental, effective_topics) =
+            match self.fetch_sessions.prepare(header.api_version, &req) {
+                PreparedFetchSession::Error(err_code) => {
+                    headers.clear();
+                    headers.put_i32(0);
+                    ResponseHeader::new(header.correlation_id).encode(headers);
+                    if header.api_version >= 1 {
+                        headers.put_i32(0); // throttle_time_ms
+                    }
+                    if header.api_version >= 7 {
+                        headers.put_i16(err_code.code());
+                        headers.put_i32(0); // session_id
+                    }
+                    headers.put_i32(0); // empty responses
+                    let frame_len = (headers.len() - 4) as i32;
+                    headers[0..4].copy_from_slice(&frame_len.to_be_bytes());
+                    self.metrics.record_fetch(0, 1);
+                    stream.write_all(headers).await?;
+                    stream.flush().await?;
+                    return Ok(());
+                }
+                PreparedFetchSession::Execute {
+                    session_id,
+                    is_incremental,
+                    topics,
+                } => (session_id, is_incremental, topics),
+            };
+        if is_incremental {
+            self.metrics.record_fetch_incremental();
+        }
+
         let fault = self.chaos.check_fault(FaultTarget::Fetch);
         let compression = configured_fetch_compression();
 
@@ -2255,7 +2400,7 @@ impl BrokerEngine {
             partitions: Vec<ResolvedPartition>,
         }
 
-        let mut resolved_topics: Vec<ResolvedTopic> = Vec::with_capacity(req.topics.len());
+        let mut resolved_topics: Vec<ResolvedTopic> = Vec::with_capacity(effective_topics.len());
         let mut cold_misses: Vec<(usize, usize, Arc<crate::partition::Partition>, i64, usize)> =
             Vec::new();
         let mut remaining_response_bytes: usize = if req.max_bytes > 0 {
@@ -2266,7 +2411,7 @@ impl BrokerEngine {
         let mut accumulated_bytes: usize = 0;
         let mut fetch_errors: u64 = 0;
 
-        for (t_idx, t) in req.topics.into_iter().enumerate() {
+        for (t_idx, t) in effective_topics.into_iter().enumerate() {
             let is_topic_authorized = self.authorizer.authorize(
                 principal,
                 client_host,
@@ -2602,6 +2747,44 @@ impl BrokerEngine {
             }
         }
 
+        // Update KIP-227 fetch session cache and delta-filter unchanged empty partitions.
+        if session_id > 0 {
+            let mut outcomes: Vec<(&str, i32, FetchPartitionOutcome)> = Vec::new();
+            for rt in &resolved_topics {
+                for rp in &rt.partitions {
+                    let has_records = rp.batches.iter().any(|b| !b.is_empty());
+                    outcomes.push((
+                        rt.topic.as_str(),
+                        rp.partition_index,
+                        FetchPartitionOutcome {
+                            has_records,
+                            high_watermark: rp.high_watermark,
+                            last_stable_offset: rp.last_stable_offset,
+                            log_start_offset: rp.log_start_offset,
+                            error_code: rp.error_code,
+                        },
+                    ));
+                }
+            }
+            let mask = self
+                .fetch_sessions
+                .record_and_filter(session_id, is_incremental, &outcomes);
+            if is_incremental {
+                let mut m_idx = 0usize;
+                for rt in &mut resolved_topics {
+                    let mut kept = Vec::with_capacity(rt.partitions.len());
+                    for rp in rt.partitions.drain(..) {
+                        if mask[m_idx] {
+                            kept.push(rp);
+                        }
+                        m_idx += 1;
+                    }
+                    rt.partitions = kept;
+                }
+                resolved_topics.retain(|rt| !rt.partitions.is_empty());
+            }
+        }
+
         // Encode response framing into `headers` while referencing payload `Bytes` zero-copy.
         headers.clear();
         let mut segments: Vec<WriteSegment> = Vec::with_capacity(resolved_topics.len() * 16 + 4);
@@ -2615,7 +2798,7 @@ impl BrokerEngine {
         }
         if header.api_version >= 7 {
             headers.put_i16(KafkaErrorCode::None.code());
-            headers.put_i32(0); // session_id
+            headers.put_i32(session_id);
         }
         headers.put_i32(resolved_topics.len() as i32);
 
@@ -2628,8 +2811,15 @@ impl BrokerEngine {
                 headers.put_i64(rp.high_watermark);
                 if header.api_version >= 4 {
                     headers.put_i64(rp.last_stable_offset);
+                }
+                if header.api_version >= 5 {
                     headers.put_i64(rp.log_start_offset);
+                }
+                if header.api_version >= 4 {
                     headers.put_i32(-1); // aborted_transactions
+                }
+                if header.api_version >= 11 {
+                    headers.put_i32(-1); // preferred_read_replica (-1 = none)
                 }
                 let rec_len: usize = rp.batches.iter().map(|b| b.len()).sum();
                 headers.put_i32(rec_len as i32);
@@ -2686,7 +2876,7 @@ impl BrokerEngine {
 
         self.metrics.record_request();
         let resp_header = ResponseHeader::new(header.correlation_id);
-        resp_header.encode(out);
+        resp_header.encode_for(out, header.api_key, header.api_version);
 
         if self.authenticator.is_sasl_required() && !session.is_authenticated() {
             return Err(OxideMqError::Protocol(format!(
@@ -3035,6 +3225,7 @@ mod tests {
                     partition_max_bytes: 65536,
                 }],
             }],
+            ..Default::default()
         };
 
         let mut fetch_body = BytesMut::new();
@@ -3068,6 +3259,7 @@ mod tests {
         let meta_req = MetadataRequest {
             topics: Some(vec!["orders".into()]),
             allow_auto_topic_creation: true,
+            ..Default::default()
         };
         let mut b = BytesMut::new();
         meta_req.encode(&mut b, 1);
@@ -3318,6 +3510,7 @@ mod tests {
                     partition_max_bytes: 65536,
                 }],
             }],
+            ..Default::default()
         };
         let mut f_buf = BytesMut::new();
         fetch_committed_req.encode(&mut f_buf, 4);
@@ -3565,6 +3758,7 @@ mod tests {
         let meta_req = MetadataRequest {
             topics: None,
             allow_auto_topic_creation: true,
+            ..Default::default()
         };
         meta_req.encode(&mut meta_body, 0);
         assert!(engine
@@ -3864,6 +4058,7 @@ mod tests {
                     partition_max_bytes: 1024,
                 }],
             }],
+            ..Default::default()
         };
         let fetch_hdr = RequestHeader::new(ApiKey::Fetch, 0, 12, Some("alice"));
         let mut f_buf = BytesMut::new();
@@ -4080,20 +4275,21 @@ mod tests {
             KafkaErrorCode::InvalidPartitions
         );
 
-        // 5. Metadata verification
+        // 5. Metadata verification (v4+ carries allow_auto_topic_creation)
         let meta_req = MetadataRequest {
             topics: Some(vec!["app-events".into(), "nonexistent".into()]),
             allow_auto_topic_creation: false,
+            ..Default::default()
         };
-        let meta_hdr = RequestHeader::new(ApiKey::Metadata, 1, 102, Some("client"));
+        let meta_hdr = RequestHeader::new(ApiKey::Metadata, 4, 102, Some("client"));
         let mut meta_buf = BytesMut::new();
-        meta_req.encode(&mut meta_buf, 1);
+        meta_req.encode(&mut meta_buf, 4);
         let mut meta_resp = engine
             .handle_connection_request(&mut session, &meta_hdr, &mut meta_buf.freeze())
             .unwrap()
             .freeze();
         let _ = ResponseHeader::decode(&mut meta_resp).unwrap();
-        let decoded_meta = MetadataResponse::decode(&mut meta_resp, 1).unwrap();
+        let decoded_meta = MetadataResponse::decode(&mut meta_resp, 4).unwrap();
         let app_events_meta = decoded_meta
             .topics
             .iter()
@@ -4987,6 +5183,7 @@ mod tests {
                         partition_max_bytes: 1024 * 1024,
                     }],
                 }],
+                ..Default::default()
             };
             let mut body = BytesMut::new();
             hdr.encode(&mut body);
@@ -5063,6 +5260,491 @@ mod tests {
         assert_eq!(
             oor_resp.responses[0].partitions[0].error_code,
             KafkaErrorCode::OffsetOutOfRange
+        );
+
+        drop(client);
+        server_handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_kip227_incremental_fetch_sessions_over_tcp() {
+        use oxidemq_protocol::messages::{FetchPartition, FetchTopic, ForgottenTopic};
+
+        let engine = Arc::new(create_test_engine());
+        let p0 = engine
+            .cluster_state()
+            .get_or_create_partition_by_name("inc-topic", 0);
+        let p1 = engine
+            .cluster_state()
+            .get_or_create_partition_by_name("inc-topic", 1);
+        p0.append_records(Bytes::from_static(b"p0-msg-0")).unwrap();
+        p1.append_records(Bytes::from_static(b"p1-msg-0")).unwrap();
+
+        let (mut client, server) = tokio::io::duplex(256 * 1024);
+        let srv_engine = Arc::clone(&engine);
+        let server_handle =
+            tokio::spawn(async move { srv_engine.process_connection(server).await });
+
+        async fn send_fetch_v11<S: AsyncRead + AsyncWrite + Unpin>(
+            stream: &mut S,
+            corr_id: i32,
+            req: &FetchRequest,
+        ) -> FetchResponse {
+            let hdr = RequestHeader::new(ApiKey::Fetch, 11, corr_id, Some("kip227-client"));
+            let mut body = BytesMut::new();
+            hdr.encode(&mut body);
+            req.encode(&mut body, 11);
+            let mut frame = BytesMut::with_capacity(4 + body.len());
+            frame.put_i32(body.len() as i32);
+            frame.extend_from_slice(&body);
+            stream.write_all(&frame).await.unwrap();
+            stream.flush().await.unwrap();
+
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf).await.unwrap();
+            let resp_len = i32::from_be_bytes(len_buf) as usize;
+            let mut resp_buf = vec![0u8; resp_len];
+            stream.read_exact(&mut resp_buf).await.unwrap();
+            let mut resp_bytes = Bytes::from(resp_buf);
+            let rh = ResponseHeader::decode(&mut resp_bytes).unwrap();
+            assert_eq!(rh.correlation_id, corr_id);
+            FetchResponse::decode(&mut resp_bytes, 11).unwrap()
+        }
+
+        // 1. Full Fetch (epoch=0) across 2 partitions opens a new session
+        let full_req = FetchRequest {
+            max_wait_ms: 50,
+            min_bytes: 1,
+            max_bytes: 1024 * 1024,
+            isolation_level: 0,
+            session_id: 0,
+            session_epoch: 0,
+            topics: vec![FetchTopic {
+                topic: "inc-topic".into(),
+                partitions: vec![
+                    FetchPartition {
+                        partition: 0,
+                        fetch_offset: 0,
+                        partition_max_bytes: 65536,
+                    },
+                    FetchPartition {
+                        partition: 1,
+                        fetch_offset: 0,
+                        partition_max_bytes: 65536,
+                    },
+                ],
+            }],
+            forgotten_topics_data: vec![],
+            rack_id: "rack-1".into(),
+        };
+        let r0 = send_fetch_v11(&mut client, 1, &full_req).await;
+        assert_eq!(r0.error_code, KafkaErrorCode::None);
+        assert!(r0.session_id > 0);
+        assert_eq!(r0.responses.len(), 1);
+        assert_eq!(r0.responses[0].partitions.len(), 2);
+        let sid = r0.session_id;
+
+        // 2. Incremental Fetch (epoch=1) advancing both offsets to 1 (caught up)
+        //    -> no new records and watermarks unchanged -> empty delta response!
+        let inc1 = FetchRequest {
+            max_wait_ms: 20,
+            min_bytes: 1,
+            max_bytes: 1024 * 1024,
+            isolation_level: 0,
+            session_id: sid,
+            session_epoch: 1,
+            topics: vec![FetchTopic {
+                topic: "inc-topic".into(),
+                partitions: vec![
+                    FetchPartition {
+                        partition: 0,
+                        fetch_offset: 1,
+                        partition_max_bytes: 65536,
+                    },
+                    FetchPartition {
+                        partition: 1,
+                        fetch_offset: 1,
+                        partition_max_bytes: 65536,
+                    },
+                ],
+            }],
+            forgotten_topics_data: vec![],
+            rack_id: "rack-1".into(),
+        };
+        let r1 = send_fetch_v11(&mut client, 2, &inc1).await;
+        assert_eq!(r1.error_code, KafkaErrorCode::None);
+        assert_eq!(r1.session_id, sid);
+        assert!(
+            r1.responses.is_empty(),
+            "Unchanged caught-up partitions should be omitted in incremental FetchResponse"
+        );
+
+        // 3. Append ONLY to partition 1, then send incremental Fetch (epoch=2) with EMPTY topics=[]!
+        p1.append_records(Bytes::from_static(b"p1-msg-1")).unwrap();
+        let inc2 = FetchRequest {
+            max_wait_ms: 50,
+            min_bytes: 1,
+            max_bytes: 1024 * 1024,
+            isolation_level: 0,
+            session_id: sid,
+            session_epoch: 2,
+            topics: vec![],
+            forgotten_topics_data: vec![],
+            rack_id: "rack-1".into(),
+        };
+        let r2 = send_fetch_v11(&mut client, 3, &inc2).await;
+        assert_eq!(r2.error_code, KafkaErrorCode::None);
+        assert_eq!(r2.session_id, sid);
+        assert_eq!(r2.responses.len(), 1);
+        assert_eq!(r2.responses[0].partitions.len(), 1);
+        assert_eq!(r2.responses[0].partitions[0].partition_index, 1);
+        assert_eq!(r2.responses[0].partitions[0].records.as_ref(), b"p1-msg-1");
+        assert!(engine.metrics().snapshot().fetch_incremental_requests_total >= 2);
+
+        // 4. Stale epoch rejected with InvalidFetchSessionEpoch
+        let stale = FetchRequest {
+            session_id: sid,
+            session_epoch: 2,
+            topics: vec![],
+            ..inc2.clone()
+        };
+        let r_stale = send_fetch_v11(&mut client, 4, &stale).await;
+        assert_eq!(r_stale.error_code, KafkaErrorCode::InvalidFetchSessionEpoch);
+
+        // 5. Forget partition 0 & close session (epoch=-1), then verify FetchSessionIdNotFound
+        let forget = FetchRequest {
+            session_id: sid,
+            session_epoch: 3,
+            topics: vec![],
+            forgotten_topics_data: vec![ForgottenTopic {
+                topic: "inc-topic".into(),
+                partitions: vec![0],
+            }],
+            ..inc2.clone()
+        };
+        let r_forget = send_fetch_v11(&mut client, 5, &forget).await;
+        assert_eq!(r_forget.error_code, KafkaErrorCode::None);
+
+        let close = FetchRequest {
+            session_id: sid,
+            session_epoch: -1,
+            topics: vec![],
+            ..inc2.clone()
+        };
+        let r_close = send_fetch_v11(&mut client, 6, &close).await;
+        assert_eq!(r_close.error_code, KafkaErrorCode::None);
+        assert_eq!(r_close.session_id, 0);
+
+        let after_close = FetchRequest {
+            session_id: sid,
+            session_epoch: 4,
+            topics: vec![],
+            ..inc2
+        };
+        let r_missing = send_fetch_v11(&mut client, 7, &after_close).await;
+        assert_eq!(r_missing.error_code, KafkaErrorCode::FetchSessionIdNotFound);
+
+        drop(client);
+        server_handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_kip848_consumer_group_heartbeat_and_metadata_v12_over_tcp() {
+        use oxidemq_protocol::messages::{ConsumerGroupHeartbeatTopicPartitions, MetadataResponse};
+
+        let engine = Arc::new(create_test_engine());
+        for p in 0..4 {
+            let _ = engine
+                .cluster_state()
+                .get_or_create_partition_by_name("kip848-orders", p);
+        }
+
+        let (mut client, server) = tokio::io::duplex(256 * 1024);
+        let srv_engine = Arc::clone(&engine);
+        let server_handle =
+            tokio::spawn(async move { srv_engine.process_connection(server).await });
+
+        async fn send_meta_v12<S: AsyncRead + AsyncWrite + Unpin>(
+            stream: &mut S,
+            corr_id: i32,
+            req: &MetadataRequest,
+        ) -> MetadataResponse {
+            let hdr = RequestHeader::new(ApiKey::Metadata, 12, corr_id, Some("kip848-cli"));
+            let mut body = BytesMut::new();
+            hdr.encode(&mut body);
+            req.encode(&mut body, 12);
+            let mut frame = BytesMut::with_capacity(4 + body.len());
+            frame.put_i32(body.len() as i32);
+            frame.extend_from_slice(&body);
+            stream.write_all(&frame).await.unwrap();
+            stream.flush().await.unwrap();
+
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf).await.unwrap();
+            let resp_len = i32::from_be_bytes(len_buf) as usize;
+            let mut resp_buf = vec![0u8; resp_len];
+            stream.read_exact(&mut resp_buf).await.unwrap();
+            let mut resp_bytes = Bytes::from(resp_buf);
+            let rh = ResponseHeader::decode_for(&mut resp_bytes, ApiKey::Metadata, 12).unwrap();
+            assert_eq!(rh.correlation_id, corr_id);
+            MetadataResponse::decode(&mut resp_bytes, 12).unwrap()
+        }
+
+        async fn send_cgh<S: AsyncRead + AsyncWrite + Unpin>(
+            stream: &mut S,
+            corr_id: i32,
+            req: &ConsumerGroupHeartbeatRequest,
+        ) -> ConsumerGroupHeartbeatResponse {
+            let hdr = RequestHeader::new(
+                ApiKey::ConsumerGroupHeartbeat,
+                0,
+                corr_id,
+                Some("kip848-cli"),
+            );
+            let mut body = BytesMut::new();
+            hdr.encode(&mut body);
+            req.encode(&mut body, 0);
+            let mut frame = BytesMut::with_capacity(4 + body.len());
+            frame.put_i32(body.len() as i32);
+            frame.extend_from_slice(&body);
+            stream.write_all(&frame).await.unwrap();
+            stream.flush().await.unwrap();
+
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf).await.unwrap();
+            let resp_len = i32::from_be_bytes(len_buf) as usize;
+            let mut resp_buf = vec![0u8; resp_len];
+            stream.read_exact(&mut resp_buf).await.unwrap();
+            let mut resp_bytes = Bytes::from(resp_buf);
+            let rh = ResponseHeader::decode_for(&mut resp_bytes, ApiKey::ConsumerGroupHeartbeat, 0)
+                .unwrap();
+            assert_eq!(rh.correlation_id, corr_id);
+            ConsumerGroupHeartbeatResponse::decode(&mut resp_bytes, 0).unwrap()
+        }
+
+        // 1. Metadata v12 returns deterministic non-zero Topic UUID and supports lookup by UUID
+        let meta = send_meta_v12(
+            &mut client,
+            1,
+            &MetadataRequest {
+                topics: Some(vec!["kip848-orders".into()]),
+                topic_ids: vec![],
+                allow_auto_topic_creation: false,
+            },
+        )
+        .await;
+        assert_eq!(meta.topics.len(), 1);
+        let topic_id = meta.topics[0].topic_id;
+        assert_ne!(topic_id, [0u8; 16]);
+        assert_eq!(meta.topics[0].partitions.len(), 4);
+
+        let meta_by_id = send_meta_v12(
+            &mut client,
+            2,
+            &MetadataRequest {
+                topics: Some(vec![]),
+                topic_ids: vec![topic_id],
+                allow_auto_topic_creation: false,
+            },
+        )
+        .await;
+        assert_eq!(meta_by_id.topics.len(), 1);
+        assert_eq!(meta_by_id.topics[0].name, "kip848-orders");
+        assert_eq!(meta_by_id.topics[0].topic_id, topic_id);
+
+        // 2. Consumer 1 joins (member_epoch=0) -> gets all 4 partitions
+        let j1 = send_cgh(
+            &mut client,
+            10,
+            &ConsumerGroupHeartbeatRequest {
+                group_id: "modern-cg".into(),
+                member_id: String::new(),
+                member_epoch: 0,
+                rebalance_timeout_ms: 30_000,
+                subscribed_topic_names: Some(vec!["kip848-orders".into()]),
+                server_assignor: Some("uniform".into()),
+                topic_partitions: Some(vec![]),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(j1.error_code, KafkaErrorCode::None);
+        let m1 = j1.member_id.clone().unwrap();
+        assert!(!m1.is_empty());
+        assert_eq!(j1.member_epoch, 1);
+        let a1 = j1.assignment.as_ref().unwrap();
+        assert_eq!(a1.topic_partitions.len(), 1);
+        assert_eq!(a1.topic_partitions[0].topic_id, topic_id);
+        assert_eq!(a1.topic_partitions[0].partitions, vec![0, 1, 2, 3]);
+
+        // Consumer 1 reports owning [0,1,2,3] -> steady-state heartbeat returns assignment=None
+        let ack1 = send_cgh(
+            &mut client,
+            11,
+            &ConsumerGroupHeartbeatRequest {
+                group_id: "modern-cg".into(),
+                member_id: m1.clone(),
+                member_epoch: 1,
+                rebalance_timeout_ms: -1,
+                topic_partitions: Some(vec![ConsumerGroupHeartbeatTopicPartitions {
+                    topic_id,
+                    partitions: vec![0, 1, 2, 3],
+                }]),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(ack1.error_code, KafkaErrorCode::None);
+        assert_eq!(ack1.member_epoch, 1);
+        assert!(ack1.assignment.is_none());
+
+        // 3. Consumer 2 joins -> cooperative zero-overlap! Initially receives [] while C1 owns all 4.
+        let j2 = send_cgh(
+            &mut client,
+            12,
+            &ConsumerGroupHeartbeatRequest {
+                group_id: "modern-cg".into(),
+                member_id: String::new(),
+                member_epoch: 0,
+                rebalance_timeout_ms: 30_000,
+                subscribed_topic_names: Some(vec!["kip848-orders".into()]),
+                server_assignor: Some("uniform".into()),
+                topic_partitions: Some(vec![]),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(j2.error_code, KafkaErrorCode::None);
+        let m2 = j2.member_id.clone().unwrap();
+        assert!(j2.assignment.as_ref().unwrap().topic_partitions.is_empty());
+
+        // 4. Consumer 1 heartbeats -> told to keep 2 partitions (revoking the other 2)
+        let hb1 = send_cgh(
+            &mut client,
+            13,
+            &ConsumerGroupHeartbeatRequest {
+                group_id: "modern-cg".into(),
+                member_id: m1.clone(),
+                member_epoch: 1,
+                rebalance_timeout_ms: -1,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(hb1.error_code, KafkaErrorCode::None);
+        assert_eq!(hb1.member_epoch, 2);
+        let c1_kept = hb1.assignment.as_ref().unwrap().topic_partitions[0]
+            .partitions
+            .clone();
+        assert_eq!(c1_kept.len(), 2);
+
+        // Consumer 1 acknowledges revocation (owned = c1_kept)
+        let rev1 = send_cgh(
+            &mut client,
+            14,
+            &ConsumerGroupHeartbeatRequest {
+                group_id: "modern-cg".into(),
+                member_id: m1.clone(),
+                member_epoch: 2,
+                rebalance_timeout_ms: -1,
+                topic_partitions: Some(vec![ConsumerGroupHeartbeatTopicPartitions {
+                    topic_id,
+                    partitions: c1_kept.clone(),
+                }]),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(rev1.error_code, KafkaErrorCode::None);
+
+        // 5. Consumer 2 heartbeats -> now receives the 2 freed partitions!
+        let hb2 = send_cgh(
+            &mut client,
+            15,
+            &ConsumerGroupHeartbeatRequest {
+                group_id: "modern-cg".into(),
+                member_id: m2.clone(),
+                member_epoch: j2.member_epoch,
+                rebalance_timeout_ms: -1,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(hb2.error_code, KafkaErrorCode::None);
+        assert_eq!(hb2.member_epoch, 2);
+        let c2_got = hb2.assignment.as_ref().unwrap().topic_partitions[0]
+            .partitions
+            .clone();
+        assert_eq!(c2_got.len(), 2);
+
+        // Union of C1 and C2 partitions = all 4 with zero overlap!
+        let mut combined = [c1_kept.as_slice(), c2_got.as_slice()].concat();
+        combined.sort_unstable();
+        assert_eq!(combined, vec![0, 1, 2, 3]);
+
+        // 6. Error checks: FencedMemberEpoch & UnsupportedAssignor
+        let fenced = send_cgh(
+            &mut client,
+            16,
+            &ConsumerGroupHeartbeatRequest {
+                group_id: "modern-cg".into(),
+                member_id: m1.clone(),
+                member_epoch: 99,
+                rebalance_timeout_ms: -1,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(fenced.error_code, KafkaErrorCode::FencedMemberEpoch);
+
+        let bad_assignor = send_cgh(
+            &mut client,
+            17,
+            &ConsumerGroupHeartbeatRequest {
+                group_id: "modern-cg".into(),
+                member_id: String::new(),
+                member_epoch: 0,
+                rebalance_timeout_ms: 30_000,
+                subscribed_topic_names: Some(vec!["kip848-orders".into()]),
+                server_assignor: Some("unknown-assignor".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(bad_assignor.error_code, KafkaErrorCode::UnsupportedAssignor);
+
+        // 7. Consumer 2 leaves (epoch=-1) -> Consumer 1 reclaims all 4 partitions!
+        let leave2 = send_cgh(
+            &mut client,
+            18,
+            &ConsumerGroupHeartbeatRequest {
+                group_id: "modern-cg".into(),
+                member_id: m2,
+                member_epoch: -1,
+                rebalance_timeout_ms: -1,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(leave2.error_code, KafkaErrorCode::None);
+
+        let reclaim1 = send_cgh(
+            &mut client,
+            19,
+            &ConsumerGroupHeartbeatRequest {
+                group_id: "modern-cg".into(),
+                member_id: m1,
+                member_epoch: 2,
+                rebalance_timeout_ms: -1,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(reclaim1.error_code, KafkaErrorCode::None);
+        assert_eq!(reclaim1.member_epoch, 3);
+        assert_eq!(
+            reclaim1.assignment.as_ref().unwrap().topic_partitions[0].partitions,
+            vec![0, 1, 2, 3]
         );
 
         drop(client);

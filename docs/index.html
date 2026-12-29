@@ -35,7 +35,7 @@
         "name": "oxideMq",
         "operatingSystem": "Linux",
         "applicationCategory": "DeveloperApplication",
-        "softwareVersion": "0.8.0",
+        "softwareVersion": "0.9.0",
         "license": "https://www.apache.org/licenses/LICENSE-2.0",
         "url": "https://ehlerst.github.io/oxideMq/",
         "codeRepository": "https://github.com/ehlerst/oxideMq",
@@ -103,8 +103,8 @@
     <div class="container">
       <section class="hero">
         <div class="badge-row">
-          <span class="badge">v0.8.0 · Rust 1.101.0</span>
-          <span class="badge secondary">34 Kafka Wire APIs</span>
+          <span class="badge">v0.9.0 · Rust 1.101.0</span>
+          <span class="badge secondary">35 Kafka Wire APIs (KIP-848 + KIP-227)</span>
           <span class="badge secondary">S3Stream + WAL + Retention GC</span>
           <span class="badge secondary">Apache-2.0 OR MIT</span>
         </div>
@@ -310,10 +310,10 @@
       </section>
 
       <section id="kafka-apis">
-        <h2>34 Kafka Wire Protocol APIs</h2>
+        <h2>35 Kafka Wire Protocol APIs (Kafka 4.x Ready)</h2>
         <p class="section-lead">
-          Full wire-protocol compatibility for producers, consumer groups, transactions, security (TLS, SASL PLAIN/SCRAM-SHA-256/512, ACLs),
-          dynamic topic/config/retention administration, and cluster controller compatibility.
+          Full wire-protocol compatibility for producers, KIP-848 &amp; Classic consumer groups, KIP-227 incremental fetch sessions,
+          transactions, security (TLS, SASL PLAIN/SCRAM-SHA-256/512, ACLs), dynamic topic/config/retention administration, and cluster controller compatibility.
         </p>
         <div class="table-wrap">
           <table>
@@ -328,14 +328,14 @@
             <tbody>
               <tr>
                 <td><code>0, 1, 2, 3, 18</code></td>
-                <td><strong>Produce, Fetch, ListOffsets, Metadata, ApiVersions</strong></td>
-                <td>Zero-copy RecordBatch v2, vectored <code>Fetch</code> with async long-polling, <code>log_start_offset</code></td>
+                <td><strong>Produce, Fetch (v0–11), ListOffsets, Metadata (v0–12), ApiVersions</strong></td>
+                <td>Zero-copy RecordBatch v2, vectored <code>Fetch</code> with KIP-227 incremental sessions &amp; async long-polling, KIP-516 Topic UUIDs</td>
                 <td><span class="pill-ok">Complete</span></td>
               </tr>
               <tr>
-                <td><code>8–16, 42</code></td>
-                <td><strong>Consumer Groups &amp; Group Admin</strong></td>
-                <td><code>JoinGroup</code> v0–5 (KIP-394), <code>SyncGroup</code> v0–3, <code>Heartbeat</code> v0–3, <code>LeaveGroup</code> v0–3, <code>OffsetCommit</code>/<code>Fetch</code>, <code>List</code>/<code>Describe</code>/<code>DeleteGroups</code></td>
+                <td><code>8–16, 42, 68</code></td>
+                <td><strong>KIP-848 &amp; Classic Consumer Groups</strong></td>
+                <td><code>ConsumerGroupHeartbeat</code> (KIP-848 server-side cooperative <code>uniform</code>/<code>range</code>), <code>JoinGroup</code>/<code>SyncGroup</code>/<code>Heartbeat</code>/<code>LeaveGroup</code>, <code>OffsetCommit</code>/<code>Fetch</code>, <code>List</code>/<code>Describe</code>/<code>DeleteGroups</code></td>
                 <td><span class="pill-ok">Complete</span></td>
               </tr>
               <tr>

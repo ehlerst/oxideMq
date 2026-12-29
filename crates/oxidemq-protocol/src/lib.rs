@@ -19,32 +19,34 @@ pub use messages::{
     AddPartitionsToTxnResponse, AddPartitionsToTxnTopic, AddPartitionsToTxnTopicResult,
     AlterConfigsRequest, AlterConfigsResource, AlterConfigsResourceResponse, AlterConfigsResponse,
     AlterableConfig, ApiVersionKey, ApiVersionsRequest, ApiVersionsResponse, BrokerMetadata,
-    CreatableTopic, CreatableTopicResult, CreateAclsRequest, CreateAclsResponse,
-    CreatePartitionsAssignment, CreatePartitionsRequest, CreatePartitionsResponse,
-    CreatePartitionsTopic, CreatePartitionsTopicResult, CreateTopicsConfig,
-    CreateTopicsReplicaAssignment, CreateTopicsRequest, CreateTopicsResponse, DeletableGroupResult,
-    DeletableTopicResult, DeleteAclsFilter, DeleteAclsFilterResult, DeleteAclsMatchingAcl,
-    DeleteAclsRequest, DeleteAclsResponse, DeleteGroupsRequest, DeleteGroupsResponse,
-    DeleteRecordsPartition, DeleteRecordsPartitionResult, DeleteRecordsRequest,
-    DeleteRecordsResponse, DeleteRecordsTopic, DeleteRecordsTopicResult, DeleteTopicsRequest,
-    DeleteTopicsResponse, DescribeAclsRequest, DescribeAclsResource, DescribeAclsResponse,
-    DescribeConfigsRequest, DescribeConfigsResource, DescribeConfigsResourceResult,
-    DescribeConfigsResponse, DescribeConfigsResult, DescribeConfigsSynonym, DescribeGroupsRequest,
-    DescribeGroupsResponse, DescribedGroup, DescribedGroupMember, EndTxnRequest, EndTxnResponse,
-    FetchPartition, FetchPartitionResponse, FetchRequest, FetchResponse, FetchTopic,
-    FetchTopicResponse, FindCoordinatorRequest, FindCoordinatorResponse, HeartbeatRequest,
-    HeartbeatResponse, InitProducerIdRequest, InitProducerIdResponse, JoinGroupRequest,
-    JoinGroupRequestProtocol, JoinGroupResponse, JoinGroupResponseMember, LeaveGroupMember,
-    LeaveGroupMemberResponse, LeaveGroupRequest, LeaveGroupResponse, ListGroupsRequest,
-    ListGroupsResponse, ListOffsetsPartition, ListOffsetsPartitionResponse, ListOffsetsRequest,
-    ListOffsetsResponse, ListOffsetsTopic, ListOffsetsTopicResponse, ListedGroup, MetadataRequest,
-    MetadataResponse, OffsetCommitPartition, OffsetCommitPartitionResponse, OffsetCommitRequest,
+    ConsumerGroupHeartbeatAssignment, ConsumerGroupHeartbeatRequest,
+    ConsumerGroupHeartbeatResponse, ConsumerGroupHeartbeatTopicPartitions, CreatableTopic,
+    CreatableTopicResult, CreateAclsRequest, CreateAclsResponse, CreatePartitionsAssignment,
+    CreatePartitionsRequest, CreatePartitionsResponse, CreatePartitionsTopic,
+    CreatePartitionsTopicResult, CreateTopicsConfig, CreateTopicsReplicaAssignment,
+    CreateTopicsRequest, CreateTopicsResponse, DeletableGroupResult, DeletableTopicResult,
+    DeleteAclsFilter, DeleteAclsFilterResult, DeleteAclsMatchingAcl, DeleteAclsRequest,
+    DeleteAclsResponse, DeleteGroupsRequest, DeleteGroupsResponse, DeleteRecordsPartition,
+    DeleteRecordsPartitionResult, DeleteRecordsRequest, DeleteRecordsResponse, DeleteRecordsTopic,
+    DeleteRecordsTopicResult, DeleteTopicsRequest, DeleteTopicsResponse, DescribeAclsRequest,
+    DescribeAclsResource, DescribeAclsResponse, DescribeConfigsRequest, DescribeConfigsResource,
+    DescribeConfigsResourceResult, DescribeConfigsResponse, DescribeConfigsResult,
+    DescribeConfigsSynonym, DescribeGroupsRequest, DescribeGroupsResponse, DescribedGroup,
+    DescribedGroupMember, EndTxnRequest, EndTxnResponse, FetchPartition, FetchPartitionResponse,
+    FetchRequest, FetchResponse, FetchTopic, FetchTopicResponse, FindCoordinatorRequest,
+    FindCoordinatorResponse, ForgottenTopic, HeartbeatRequest, HeartbeatResponse,
+    InitProducerIdRequest, InitProducerIdResponse, JoinGroupRequest, JoinGroupRequestProtocol,
+    JoinGroupResponse, JoinGroupResponseMember, LeaveGroupMember, LeaveGroupMemberResponse,
+    LeaveGroupRequest, LeaveGroupResponse, ListGroupsRequest, ListGroupsResponse,
+    ListOffsetsPartition, ListOffsetsPartitionResponse, ListOffsetsRequest, ListOffsetsResponse,
+    ListOffsetsTopic, ListOffsetsTopicResponse, ListedGroup, MetadataRequest, MetadataResponse,
+    OffsetCommitPartition, OffsetCommitPartitionResponse, OffsetCommitRequest,
     OffsetCommitResponse, OffsetCommitTopic, OffsetCommitTopicResponse,
     OffsetFetchPartitionResponse, OffsetFetchRequest, OffsetFetchResponse, OffsetFetchTopic,
     OffsetFetchTopicResponse, PartitionMetadata, PartitionProduceData, PartitionProduceResponse,
     ProduceRequest, ProduceResponse, SaslAuthenticateRequest, SaslAuthenticateResponse,
-    SyncGroupRequest, SyncGroupRequestAssignment, SyncGroupResponse, TopicProduceData,
-    TopicProduceResponse,
+    SyncGroupRequest, SyncGroupRequestAssignment, SyncGroupResponse, TopicMetadata,
+    TopicProduceData, TopicProduceResponse,
 };
 
 pub use parser::{KafkaDecoder, KafkaEncoder};
@@ -87,6 +89,7 @@ pub enum ApiKey {
     SaslAuthenticate = 36,
     CreatePartitions = 37,
     DeleteGroups = 42,
+    ConsumerGroupHeartbeat = 68,
 }
 
 impl ApiKey {
@@ -126,7 +129,29 @@ impl ApiKey {
             36 => Some(Self::SaslAuthenticate),
             37 => Some(Self::CreatePartitions),
             42 => Some(Self::DeleteGroups),
+            68 => Some(Self::ConsumerGroupHeartbeat),
             _ => None,
+        }
+    }
+
+    /// Returns `true` if `(self, api_version)` uses Kafka flexible encoding (RequestHeader v2).
+    #[inline]
+    pub const fn is_flexible_version(self, api_version: i16) -> bool {
+        match self {
+            Self::Metadata => api_version >= 9,
+            Self::ApiVersions => api_version >= 3,
+            Self::ConsumerGroupHeartbeat => api_version >= 0,
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if `(self, api_version)` uses ResponseHeader v1 (correlation_id + TAG_BUFFER).
+    /// Per the Kafka specification, `ApiVersions` always uses ResponseHeader v0 even in v3+.
+    #[inline]
+    pub const fn uses_flexible_response_header(self, api_version: i16) -> bool {
+        match self {
+            Self::ApiVersions => false,
+            _ => self.is_flexible_version(api_version),
         }
     }
 }
@@ -167,6 +192,13 @@ mod tests {
         assert_eq!(ApiKey::from_i16(36), Some(ApiKey::SaslAuthenticate));
         assert_eq!(ApiKey::from_i16(37), Some(ApiKey::CreatePartitions));
         assert_eq!(ApiKey::from_i16(42), Some(ApiKey::DeleteGroups));
+        assert_eq!(ApiKey::from_i16(68), Some(ApiKey::ConsumerGroupHeartbeat));
         assert_eq!(ApiKey::from_i16(99), None);
+        assert!(ApiKey::ConsumerGroupHeartbeat.is_flexible_version(0));
+        assert!(ApiKey::ConsumerGroupHeartbeat.uses_flexible_response_header(0));
+        assert!(ApiKey::Metadata.is_flexible_version(9));
+        assert!(!ApiKey::Metadata.is_flexible_version(8));
+        assert!(ApiKey::ApiVersions.is_flexible_version(3));
+        assert!(!ApiKey::ApiVersions.uses_flexible_response_header(3));
     }
 }

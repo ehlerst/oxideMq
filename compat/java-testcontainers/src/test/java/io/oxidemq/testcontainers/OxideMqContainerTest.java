@@ -258,4 +258,106 @@ class OxideMqContainerTest {
             pool.shutdownNow();
         }
     }
+
+    @Test
+    @DisplayName("Verify KIP-848 Next-Gen Consumer Group Protocol (group.protocol=consumer) & KIP-227 Incremental Fetch via Official Java Kafka Client")
+    void testKafkaKip848ConsumerGroupAndIncrementalFetch() throws Exception {
+        String bootstrap = consumerContainer.getBootstrapServers();
+        String topic = "kip848-modern-topic";
+
+        // 1. Create a 4-partition topic via AdminClient
+        Properties adminProps = new Properties();
+        adminProps.put(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
+        try (AdminClient admin = AdminClient.create(adminProps)) {
+            admin.createTopics(Collections.singletonList(new NewTopic(topic, 4, (short) 1)))
+                    .all()
+                    .get();
+        }
+
+        // 2. Produce 40 records across all 4 partitions
+        Properties prodProps = new Properties();
+        prodProps.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
+        prodProps.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
+        prodProps.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
+        prodProps.put(ProducerConfig.ACKS_CONFIG, "1");
+
+        try (KafkaProducer<String, String> producer = new KafkaProducer<>(prodProps)) {
+            for (int i = 0; i < 40; i++) {
+                producer.send(new ProducerRecord<>(topic, i % 4, "kip848-k-" + i, "kip848-v-" + i)).get();
+            }
+        }
+
+        // 3. Single KIP-848 consumer subscribes with group.protocol=consumer, consumes all 40 records, commits offsets
+        Properties consProps = new Properties();
+        consProps.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
+        consProps.put(ConsumerConfig.GROUP_ID_CONFIG, "java-kip848-single-group");
+        consProps.put(ConsumerConfig.GROUP_PROTOCOL_CONFIG, "consumer");
+        consProps.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
+        consProps.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false");
+        consProps.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
+        consProps.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
+
+        Map<String, String> seen = new HashMap<>();
+        try (KafkaConsumer<String, String> consumer = new KafkaConsumer<>(consProps)) {
+            consumer.subscribe(Collections.singletonList(topic));
+            long deadline = System.currentTimeMillis() + 20000;
+            while (seen.size() < 40 && System.currentTimeMillis() < deadline) {
+                ConsumerRecords<String, String> records = consumer.poll(Duration.ofMillis(250));
+                for (ConsumerRecord<String, String> rec : records) {
+                    seen.put(rec.key(), rec.value());
+                }
+            }
+            assertEquals(40, seen.size(), "KIP-848 consumer should consume all 40 records");
+            assertEquals(4, consumer.assignment().size(), "Single KIP-848 consumer should own all 4 partitions");
+            consumer.commitSync();
+        }
+
+        // 4. Two concurrent KIP-848 consumers cooperatively rebalance 4 partitions (2 each) with zero overlap
+        String multiGroup = "java-kip848-multi-group";
+        Set<String> sharedKeys = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        java.util.concurrent.CountDownLatch balancedLatch = new java.util.concurrent.CountDownLatch(2);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            java.util.concurrent.Callable<Integer> worker = () -> {
+                Properties p = new Properties();
+                p.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
+                p.put(ConsumerConfig.GROUP_ID_CONFIG, multiGroup);
+                p.put(ConsumerConfig.GROUP_PROTOCOL_CONFIG, "consumer");
+                p.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
+                p.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "true");
+                p.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
+                p.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
+
+                boolean countedBalanced = false;
+                int finalAssignmentSize = 0;
+                try (KafkaConsumer<String, String> c = new KafkaConsumer<>(p)) {
+                    c.subscribe(Collections.singletonList(topic));
+                    long end = System.currentTimeMillis() + 20000;
+                    while (System.currentTimeMillis() < end) {
+                        ConsumerRecords<String, String> recs = c.poll(Duration.ofMillis(200));
+                        for (ConsumerRecord<String, String> r : recs) {
+                            sharedKeys.add(r.key());
+                        }
+                        finalAssignmentSize = c.assignment().size();
+                        if (!countedBalanced && finalAssignmentSize == 2) {
+                            countedBalanced = true;
+                            balancedLatch.countDown();
+                        }
+                        if (balancedLatch.getCount() == 0 && sharedKeys.size() == 40) {
+                            break;
+                        }
+                    }
+                }
+                return finalAssignmentSize;
+            };
+
+            Future<Integer> f1 = pool.submit(worker);
+            Future<Integer> f2 = pool.submit(worker);
+            assertEquals(2, f1.get(), "KIP-848 Consumer 1 should own 2 of 4 partitions after cooperative rebalance");
+            assertEquals(2, f2.get(), "KIP-848 Consumer 2 should own 2 of 4 partitions after cooperative rebalance");
+            assertEquals(40, sharedKeys.size(), "Two KIP-848 consumers should collectively consume all 40 records");
+        } finally {
+            pool.shutdownNow();
+        }
+    }
 }

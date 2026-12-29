@@ -1,10 +1,10 @@
 # oxideMq — Engineering Roadmap
 
-## Released Milestones (`v0.1.0` – `v0.8.0`)
+## Released Milestones (`v0.1.0` – `v0.9.0`)
 
 ### Core Engine & Wire Protocol
 - **Rust 1.101.0 Speed-First Toolchain:** Fat LTO (`codegen-units = 1`, `trim-paths = "all"`), `#[optimize(speed)]` hot paths, and runtime-detected hardware CRC32C (`x86_64` SSE4.2 / `aarch64` ARMv8 CRC + Slicing-by-8 fallback).
-- **34 Kafka Binary Wire Protocol APIs:** Zero-copy `Bytes`/`BytesMut` framing covering `Produce`, `Fetch`, `Metadata`, `ListOffsets`, `ApiVersions`, full Classic Consumer Groups (`JoinGroup` v0–v5, `SyncGroup` v0–v3, `Heartbeat` v0–v3, `LeaveGroup` v0–v3, `OffsetCommit`, `OffsetFetch`, `FindCoordinator`), Transactions (`InitProducerId`, `AddPartitionsToTxn`, `AddOffsetsToTxn`, `EndTxn`), Admin (`CreateTopics`, `DeleteTopics`, `CreatePartitions`, `DeleteRecords`, `DescribeConfigs`, `AlterConfigs`, `ListGroups`, `DescribeGroups`, `DeleteGroups`), Security (`SaslHandshake`, `SaslAuthenticate`, `DescribeAcls`, `CreateAcls`, `DeleteAcls`), and legacy controller compatibility APIs.
+- **35 Kafka Binary Wire Protocol APIs (Kafka 4.x Ready):** Zero-copy `Bytes`/`BytesMut` framing covering `Produce`, `Fetch` (`v0–v11` with KIP-227 incremental sessions), `Metadata` (`v0–v12` with KIP-516 deterministic Topic UUIDs), `ListOffsets`, `ApiVersions`, **KIP-848 Next-Gen Consumer Groups** (`ConsumerGroupHeartbeat` API key 68 with server-side cooperative `uniform`/`range` assignment), full Classic Consumer Groups (`JoinGroup` v0–v5, `SyncGroup` v0–v3, `Heartbeat` v0–v3, `LeaveGroup` v0–v3, `OffsetCommit`, `OffsetFetch`, `FindCoordinator`), Transactions, Admin, Security (`SaslHandshake`, `SaslAuthenticate`, `Describe/Create/DeleteAcls`), and legacy controller compatibility APIs.
 - **Zero-Copy Vectored `Fetch` & Async Long-Polling (`v0.6.1`–`v0.7.0`):** `write_vectored` (`writev`) streaming directly from `LogCache`/`BlockCache` slices with per-stream Dekker-safe `tokio::sync::Notify` long-polling (`max_wait_ms` / `min_bytes`), cutting idle consumer broker CPU by **94.4×** vs Apache Kafka `4.4.0`.
 
 ### S3Stream Storage, Durability & Lifecycle
@@ -21,10 +21,6 @@
 ---
 
 ## Upcoming Roadmap
-
-### Next Up (`v0.9.0`) — Kafka 4.x Protocol Modernization
-- **KIP-848 (`ConsumerGroupHeartbeat`, API key 68):** Native Kafka 4.x server-side consumer group protocol alongside existing Classic `JoinGroup`/`SyncGroup` support.
-- **KIP-227 Incremental Fetch Sessions (`Fetch` v7–v11):** Stateful incremental fetch sessions for high-efficiency polling across 100+ partition workloads.
 
 ### Production Scale & Multi-Broker Compute (`v1.0.0`)
 - **Disk-Backed S3 Backend Qualification:** Full multi-tens-of-GB endurance testing against real disk-backed S3 backends (MinIO, Garage, AWS S3) including real range-read tail latency profiling and SigV4 edge cases.

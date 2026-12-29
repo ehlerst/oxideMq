@@ -1157,6 +1157,14 @@ fn encode_otlp_metrics_payload(
         snap.fetch_long_polls_total,
     ));
     metric_list.push(OtlpMetric::counter_u64(
+        "oxidemq.fetch.incremental_requests",
+        "Total KIP-227 incremental Fetch session requests processed",
+        "",
+        start_time_unix_nano,
+        &now_nanos,
+        snap.fetch_incremental_requests_total,
+    ));
+    metric_list.push(OtlpMetric::counter_u64(
         "oxidemq.s3.compactions",
         "Total S3Stream compaction merges completed",
         "",

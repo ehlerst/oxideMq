@@ -7,13 +7,13 @@
 [![Docker Image](https://img.shields.io/badge/docker-ehlers320%2Foxidemq-blue?logo=docker)](https://hub.docker.com/r/ehlers320/oxidemq)
 [![License](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-green)](LICENSE-APACHE)
 
-📖 **[Documentation](https://ehlerst.github.io/oxideMq/)** · 🐳 **[Docker Hub](https://hub.docker.com/r/ehlers320/oxidemq)** · 📋 **[API Status (34 APIs)](docs/api-status.md)** · 🗺️ **[Roadmap](docs/roadmap.md)**
+📖 **[Documentation](https://ehlerst.github.io/oxideMq/)** · 🐳 **[Docker Hub](https://hub.docker.com/r/ehlers320/oxidemq)** · 📋 **[API Status (35 APIs)](docs/api-status.md)** · 🗺️ **[Roadmap](docs/roadmap.md)**
 
 ---
 
-## ✨ Key Capabilities (`v0.8.0`)
+## ✨ Key Capabilities (`v0.9.0`)
 
-- **34 Apache Kafka® Wire Protocol APIs**: Zero-copy `Bytes`/`BytesMut` framing for `Produce`, vectored `writev` `Fetch` with async `max_wait_ms`/`min_bytes` long-polling, `Metadata`, `ListOffsets`, full Classic Consumer Groups (`JoinGroup` v0–v5 with KIP-394 & static membership, `SyncGroup` v0–v3, `Heartbeat` v0–v3, `LeaveGroup` v0–v3, `OffsetCommit`, `OffsetFetch`), Transactions, SASL (`PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`), Deny-precedence Kafka ACLs, `CreateTopics`/`DeleteTopics`/`CreatePartitions`, `DeleteRecords` (KIP-107), and `DescribeConfigs`/`AlterConfigs`.
+- **35 Apache Kafka® Wire Protocol APIs (Kafka 4.x Ready)**: Zero-copy `Bytes`/`BytesMut` framing for `Produce`, vectored `writev` `Fetch` (`v0–v11`) with **KIP-227 Incremental Fetch Sessions** and async `max_wait_ms`/`min_bytes` long-polling, `Metadata` (`v0–v12` with **KIP-516 Topic UUIDs**), `ListOffsets`, **KIP-848 Next-Gen Consumer Group Protocol** (`ConsumerGroupHeartbeat` API key 68 with server-side cooperative `uniform`/`range` assignment), full Classic Consumer Groups (`JoinGroup` v0–v5 with KIP-394 & static membership, `SyncGroup` v0–v3, `Heartbeat` v0–v3, `LeaveGroup` v0–v3, `OffsetCommit`, `OffsetFetch`), Transactions, SASL (`PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`), Deny-precedence Kafka ACLs, `CreateTopics`/`DeleteTopics`/`CreatePartitions`, `DeleteRecords` (KIP-107), and `DescribeConfigs`/`AlterConfigs`.
 - **Diskless S3Stream Storage & Stateless Recovery**:
   - Vectored `FileWal` with streaming hardware CRC32C (`x86_64` SSE4.2 / `aarch64` ARMv8 CRC + Slicing-by-8 fallback) and automatic WAL segment pruning after S3 upload.
   - 32-shard Tier 1 `LogCache` (hot tail reads) + 16-shard single-flight Tier 2 `BlockCache` (cold S3 reads with bounded concurrency & non-competing prefetch).
@@ -92,7 +92,7 @@ oxideMq/
 │   ├── oxidemq-core/               # Shared types, errors, OxideConfig, AlignedBuffer, hardware CRC32C
 │   ├── oxidemq-wal/                # Write-Ahead Log framing, MemoryWal, FileWal, pruning, crash recovery
 │   ├── oxidemq-s3stream/           # S3Stream, 32-shard LogCache, 16-shard BlockCache, Uploader, Compactor, Retention GC
-│   ├── oxidemq-protocol/           # Pure-Rust zero-copy Kafka wire protocol (34 APIs)
+│   ├── oxidemq-protocol/           # Pure-Rust zero-copy Kafka wire protocol (35 APIs, KIP-227/516/848)
 │   ├── oxidemq-broker/             # BrokerEngine, ClusterState, GroupCoordinator, Txns, SASL, ACLs, SchemaRegistry, ChaosEngine, BrokerMetrics
 │   ├── oxidemq-server/             # `oxidemq` daemon (:9092, :9093, :8081, :8082), OTLP exporter, Web Console
 │   ├── oxidemq-benchmarks/         # Criterion micro/macro benchmarks + `oxidemq-bench` load generator

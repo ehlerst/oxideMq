@@ -1,12 +1,15 @@
+use crate::router::ClusterState;
 use bytes::Bytes;
 use oxidemq_core::types::TopicPartition;
 use oxidemq_protocol::{
-    DescribedGroup, DescribedGroupMember, JoinGroupRequest, JoinGroupResponse,
-    JoinGroupResponseMember, KafkaErrorCode, LeaveGroupMember, LeaveGroupMemberResponse,
-    SyncGroupRequest, SyncGroupResponse,
+    ConsumerGroupHeartbeatAssignment, ConsumerGroupHeartbeatRequest,
+    ConsumerGroupHeartbeatResponse, ConsumerGroupHeartbeatTopicPartitions, DescribedGroup,
+    DescribedGroupMember, JoinGroupRequest, JoinGroupResponse, JoinGroupResponseMember,
+    KafkaErrorCode, LeaveGroupMember, LeaveGroupMemberResponse, SyncGroupRequest,
+    SyncGroupResponse,
 };
 use parking_lot::RwLock;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,6 +19,8 @@ const MIN_SESSION_TIMEOUT_MS: u64 = 1_000;
 const MIN_REBALANCE_WAIT_MS: u64 = 250;
 const MAX_REBALANCE_WAIT_MS: u64 = 10_000;
 const MAX_SYNC_WAIT_MS: u64 = 10_000;
+const KIP848_HEARTBEAT_INTERVAL_MS: i32 = 1_000;
+const KIP848_DEFAULT_SESSION_TIMEOUT_MS: u64 = 45_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GroupState {
@@ -279,10 +284,286 @@ fn error_join_response(error_code: KafkaErrorCode, member_id: String) -> JoinGro
     }
 }
 
-/// Pure-Rust consumer group coordinator handling rebalances, heartbeats, and committed offsets.
+/// Member state for a KIP-848 next-generation consumer group.
+#[derive(Debug, Clone)]
+struct Kip848Member {
+    member_id: String,
+    instance_id: Option<String>,
+    client_id: String,
+    client_host: String,
+    member_epoch: i32,
+    rebalance_timeout_ms: i32,
+    server_assignor: String,
+    subscribed_topics: BTreeSet<String>,
+    /// Partitions currently reported as owned by this member.
+    owned_partitions: BTreeMap<[u8; 16], BTreeSet<i32>>,
+    /// Server-computed target assignment for the current `group_epoch`.
+    target_assignment: BTreeMap<[u8; 16], BTreeSet<i32>>,
+    /// Last assignment delivered to this member in a `ConsumerGroupHeartbeatResponse`.
+    last_sent_assignment: Option<BTreeMap<[u8; 16], BTreeSet<i32>>>,
+    last_heartbeat: Instant,
+}
+
+/// Group state for a KIP-848 next-generation consumer group (server-side cooperative assignment).
+struct Kip848Group {
+    group_epoch: i32,
+    assignor_name: String,
+    last_metadata_version: u64,
+    members: BTreeMap<String, Kip848Member>,
+    offsets: HashMap<TopicPartition, i64>,
+}
+
+impl Kip848Group {
+    fn new() -> Self {
+        Self {
+            group_epoch: 0,
+            assignor_name: "uniform".to_string(),
+            last_metadata_version: 0,
+            members: BTreeMap::new(),
+            offsets: HashMap::new(),
+        }
+    }
+
+    fn state_str(&self) -> &'static str {
+        if self.members.is_empty() {
+            return "Empty";
+        }
+        let all_stable = self.members.values().all(|m| {
+            m.member_epoch == self.group_epoch && m.owned_partitions == m.target_assignment
+        });
+        if all_stable {
+            "Stable"
+        } else {
+            "Reconciling"
+        }
+    }
+
+    fn evict_expired_members(&mut self) -> bool {
+        let now = Instant::now();
+        let before = self.members.len();
+        self.members.retain(|_, m| {
+            let timeout_ms = if m.rebalance_timeout_ms > 0 {
+                (m.rebalance_timeout_ms as u64).max(KIP848_DEFAULT_SESSION_TIMEOUT_MS)
+            } else {
+                KIP848_DEFAULT_SESSION_TIMEOUT_MS
+            };
+            now.saturating_duration_since(m.last_heartbeat) <= Duration::from_millis(timeout_ms)
+        });
+        self.members.len() != before
+    }
+
+    /// Recomputes `target_assignment` for every live member using server-side `uniform` or `range` assignment.
+    /// Returns `true` if `group_epoch` was incremented.
+    fn recompute_target_assignments(&mut self, cluster: &ClusterState, force_bump: bool) -> bool {
+        self.last_metadata_version = cluster.metadata_version();
+
+        if self.members.is_empty() {
+            if force_bump {
+                self.group_epoch += 1;
+                return true;
+            }
+            return false;
+        }
+
+        // Determine group assignor (use "range" if any member explicitly asks for it, else "uniform").
+        let use_range = self.members.values().any(|m| m.server_assignor == "range");
+        self.assignor_name = if use_range {
+            "range".to_string()
+        } else {
+            "uniform".to_string()
+        };
+
+        // Collect all subscribed topics -> (topic_id, sorted partition indices, sorted subscribing member_ids).
+        let mut topic_subscribers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (mid, m) in &self.members {
+            for t in &m.subscribed_topics {
+                topic_subscribers
+                    .entry(t.clone())
+                    .or_default()
+                    .push(mid.clone());
+            }
+        }
+
+        let mut new_targets: BTreeMap<String, BTreeMap<[u8; 16], BTreeSet<i32>>> = self
+            .members
+            .keys()
+            .map(|mid| (mid.clone(), BTreeMap::new()))
+            .collect();
+
+        if use_range {
+            for (topic_name, mut subs) in topic_subscribers {
+                let Some(part_indices) = cluster.topic_partition_indices(&topic_name) else {
+                    continue;
+                };
+                subs.sort();
+                let topic_id = cluster.topic_id_for_name(&topic_name);
+                let n_parts = part_indices.len();
+                let n_subs = subs.len();
+                let base = n_parts / n_subs;
+                let extra = n_parts % n_subs;
+                let mut cursor = 0usize;
+                for (i, mid) in subs.into_iter().enumerate() {
+                    let count = base + usize::from(i < extra);
+                    if count > 0 {
+                        let entry = new_targets
+                            .entry(mid)
+                            .or_default()
+                            .entry(topic_id)
+                            .or_default();
+                        for &p in &part_indices[cursor..cursor + count] {
+                            entry.insert(p);
+                        }
+                    }
+                    cursor += count;
+                }
+            }
+        } else {
+            // KIP-848 Uniform assignor: sticky-aware balanced distribution across all subscribed partitions.
+            let mut all_partitions: Vec<([u8; 16], i32, Vec<String>)> = Vec::new();
+            for (topic_name, mut subs) in topic_subscribers {
+                let Some(part_indices) = cluster.topic_partition_indices(&topic_name) else {
+                    continue;
+                };
+                subs.sort();
+                let topic_id = cluster.topic_id_for_name(&topic_name);
+                for p in part_indices {
+                    all_partitions.push((topic_id, p, subs.clone()));
+                }
+            }
+
+            let total_members = self.members.len();
+            let max_per_member = all_partitions.len().div_ceil(total_members).max(1);
+            let mut counts: HashMap<String, usize> =
+                self.members.keys().map(|mid| (mid.clone(), 0)).collect();
+            let mut unassigned: Vec<([u8; 16], i32, Vec<String>)> = Vec::new();
+
+            // Pass 1 (Sticky): keep currently owned partitions if the member still subscribes and is under cap.
+            for (tid, p, subs) in all_partitions {
+                let sticky_owner = subs.iter().find(|mid| {
+                    let under_cap = counts.get(*mid).copied().unwrap_or(0) < max_per_member;
+                    under_cap
+                        && self
+                            .members
+                            .get(*mid)
+                            .and_then(|m| m.owned_partitions.get(&tid))
+                            .is_some_and(|ps| ps.contains(&p))
+                });
+                if let Some(owner) = sticky_owner {
+                    new_targets
+                        .entry(owner.clone())
+                        .or_default()
+                        .entry(tid)
+                        .or_default()
+                        .insert(p);
+                    *counts.entry(owner.clone()).or_insert(0) += 1;
+                } else {
+                    unassigned.push((tid, p, subs));
+                }
+            }
+
+            // Pass 2 (Balance): assign remaining partitions to the least-loaded eligible subscriber.
+            for (tid, p, subs) in unassigned {
+                if let Some(best) = subs
+                    .iter()
+                    .min_by_key(|mid| (counts.get(*mid).copied().unwrap_or(0), (*mid).as_str()))
+                {
+                    new_targets
+                        .entry(best.clone())
+                        .or_default()
+                        .entry(tid)
+                        .or_default()
+                        .insert(p);
+                    *counts.entry(best.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let mut any_changed = false;
+        for (mid, m) in &mut self.members {
+            let target = new_targets.remove(mid).unwrap_or_default();
+            if m.target_assignment != target {
+                m.target_assignment = target;
+                any_changed = true;
+            }
+        }
+
+        if any_changed || force_bump {
+            self.group_epoch += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Computes the cooperative reconciled assignment for `member_id`, excluding any partition
+    /// still reported as owned by another live member (KIP-848 zero-overlap invariant).
+    fn reconciled_assignment_for(&self, member_id: &str) -> BTreeMap<[u8; 16], BTreeSet<i32>> {
+        let Some(member) = self.members.get(member_id) else {
+            return BTreeMap::new();
+        };
+
+        let mut claimed_by_others: HashSet<([u8; 16], i32)> = HashSet::new();
+        for (other_id, other) in &self.members {
+            if other_id == member_id {
+                continue;
+            }
+            for (&tid, parts) in &other.owned_partitions {
+                for &p in parts {
+                    claimed_by_others.insert((tid, p));
+                }
+            }
+        }
+
+        let mut out = BTreeMap::new();
+        for (&tid, parts) in &member.target_assignment {
+            let mut allowed = BTreeSet::new();
+            for &p in parts {
+                if !claimed_by_others.contains(&(tid, p)) {
+                    allowed.insert(p);
+                }
+            }
+            if !allowed.is_empty() {
+                out.insert(tid, allowed);
+            }
+        }
+        out
+    }
+}
+
+fn map_to_wire_assignment(
+    map: &BTreeMap<[u8; 16], BTreeSet<i32>>,
+) -> ConsumerGroupHeartbeatAssignment {
+    let topic_partitions = map
+        .iter()
+        .map(|(&topic_id, parts)| ConsumerGroupHeartbeatTopicPartitions {
+            topic_id,
+            partitions: parts.iter().copied().collect(),
+        })
+        .collect();
+    ConsumerGroupHeartbeatAssignment { topic_partitions }
+}
+
+fn wire_tps_to_map(
+    tps: &[ConsumerGroupHeartbeatTopicPartitions],
+) -> BTreeMap<[u8; 16], BTreeSet<i32>> {
+    let mut map: BTreeMap<[u8; 16], BTreeSet<i32>> = BTreeMap::new();
+    for tp in tps {
+        if !tp.partitions.is_empty() {
+            let entry = map.entry(tp.topic_id).or_default();
+            for &p in &tp.partitions {
+                entry.insert(p);
+            }
+        }
+    }
+    map
+}
+
+/// Pure-Rust consumer group coordinator handling Classic (`JoinGroup`/`SyncGroup`) and
+/// KIP-848 (`ConsumerGroupHeartbeat`) rebalances, heartbeats, and committed offsets.
 #[derive(Default)]
 pub struct GroupCoordinator {
     groups: Arc<RwLock<HashMap<String, ConsumerGroup>>>,
+    kip848_groups: Arc<RwLock<HashMap<String, Kip848Group>>>,
     next_member_counter: AtomicI32,
     version: AtomicU64,
 }
@@ -291,8 +572,279 @@ impl GroupCoordinator {
     pub fn new() -> Self {
         Self {
             groups: Arc::new(RwLock::new(HashMap::new())),
+            kip848_groups: Arc::new(RwLock::new(HashMap::new())),
             next_member_counter: AtomicI32::new(1),
             version: AtomicU64::new(0),
+        }
+    }
+
+    fn generate_uuid_member_id(&self) -> String {
+        let seq = self.next_member_counter.fetch_add(1, Ordering::Relaxed) as u64;
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let a = ((ts >> 32) ^ seq.wrapping_mul(0x9e37_79b9)) as u32;
+        let b = (ts >> 16) as u16;
+        let c = (ts as u16) & 0x0fff;
+        let d = ((seq ^ (ts >> 48)) as u16) & 0x0fff;
+        let e = (ts.wrapping_mul(0x517c_c1b7_2722_0a95) ^ seq) & 0x0000_ffff_ffff_ffff;
+        format!("{:08x}-{:04x}-4{:03x}-a{:03x}-{:012x}", a, b, c, d, e)
+    }
+
+    /// Handles KIP-848 `ConsumerGroupHeartbeat` (API Key 68, v0) with server-side cooperative assignment.
+    pub fn handle_consumer_group_heartbeat(
+        &self,
+        req: &ConsumerGroupHeartbeatRequest,
+        cluster: &ClusterState,
+        client_id: &str,
+        client_host: &str,
+    ) -> ConsumerGroupHeartbeatResponse {
+        if req.group_id.is_empty() {
+            return ConsumerGroupHeartbeatResponse {
+                throttle_time_ms: 0,
+                error_code: KafkaErrorCode::InvalidGroupId,
+                error_message: Some("Group ID must not be empty".into()),
+                member_id: None,
+                member_epoch: 0,
+                heartbeat_interval_ms: KIP848_HEARTBEAT_INTERVAL_MS,
+                assignment: None,
+            };
+        }
+
+        if let Some(ref assignor) = req.server_assignor {
+            if !assignor.is_empty() && assignor != "uniform" && assignor != "range" {
+                return ConsumerGroupHeartbeatResponse {
+                    throttle_time_ms: 0,
+                    error_code: KafkaErrorCode::UnsupportedAssignor,
+                    error_message: Some(format!(
+                        "Unsupported server assignor '{}'; supported: uniform, range",
+                        assignor
+                    )),
+                    member_id: if req.member_id.is_empty() {
+                        None
+                    } else {
+                        Some(req.member_id.clone())
+                    },
+                    member_epoch: req.member_epoch,
+                    heartbeat_interval_ms: KIP848_HEARTBEAT_INTERVAL_MS,
+                    assignment: None,
+                };
+            }
+        }
+
+        let mut k_groups = self.kip848_groups.write();
+
+        // Leave group (-1 = full leave, -2 = static member temporary leave)
+        if req.member_epoch == -1 || req.member_epoch == -2 {
+            if let Some(group) = k_groups.get_mut(&req.group_id) {
+                let removed = group.members.remove(&req.member_id).is_some();
+                if removed {
+                    group.recompute_target_assignments(cluster, true);
+                    self.bump_version();
+                }
+            }
+            return ConsumerGroupHeartbeatResponse {
+                throttle_time_ms: 0,
+                error_code: KafkaErrorCode::None,
+                error_message: None,
+                member_id: Some(req.member_id.clone()),
+                member_epoch: req.member_epoch,
+                heartbeat_interval_ms: KIP848_HEARTBEAT_INTERVAL_MS,
+                assignment: None,
+            };
+        }
+
+        if req.member_epoch < -2 {
+            return ConsumerGroupHeartbeatResponse {
+                throttle_time_ms: 0,
+                error_code: KafkaErrorCode::InvalidRequest,
+                error_message: Some(format!("Invalid member_epoch {}", req.member_epoch)),
+                member_id: Some(req.member_id.clone()),
+                member_epoch: req.member_epoch,
+                heartbeat_interval_ms: KIP848_HEARTBEAT_INTERVAL_MS,
+                assignment: None,
+            };
+        }
+
+        // Migrate any pre-existing committed offsets from restored Classic snapshot on first access.
+        let group = k_groups.entry(req.group_id.clone()).or_insert_with(|| {
+            let mut g = Kip848Group::new();
+            if let Some(classic) = self.groups.write().remove(&req.group_id) {
+                g.offsets = classic.offsets;
+            }
+            g
+        });
+
+        let expired_any = group.evict_expired_members();
+        let mut need_recompute =
+            expired_any || group.last_metadata_version != cluster.metadata_version();
+        let mut force_bump = expired_any;
+        let is_joining = req.member_epoch == 0;
+
+        let member_id = if is_joining {
+            let assigned_id = if req.member_id.is_empty() {
+                if let Some(ref inst) = req.instance_id {
+                    group
+                        .members
+                        .values()
+                        .find(|m| m.instance_id.as_deref() == Some(inst.as_str()))
+                        .map(|m| m.member_id.clone())
+                        .unwrap_or_else(|| self.generate_uuid_member_id())
+                } else {
+                    self.generate_uuid_member_id()
+                }
+            } else {
+                req.member_id.clone()
+            };
+
+            // Static instance replacement
+            if let Some(ref inst) = req.instance_id {
+                let stale: Vec<String> = group
+                    .members
+                    .values()
+                    .filter(|m| {
+                        m.instance_id.as_deref() == Some(inst.as_str())
+                            && m.member_id != assigned_id
+                    })
+                    .map(|m| m.member_id.clone())
+                    .collect();
+                for sid in stale {
+                    group.members.remove(&sid);
+                }
+            }
+
+            let subscribed_topics: BTreeSet<String> = req
+                .subscribed_topic_names
+                .clone()
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            let owned_partitions = req
+                .topic_partitions
+                .as_deref()
+                .map(wire_tps_to_map)
+                .unwrap_or_default();
+            let server_assignor = req
+                .server_assignor
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "uniform".to_string());
+
+            group.members.insert(
+                assigned_id.clone(),
+                Kip848Member {
+                    member_id: assigned_id.clone(),
+                    instance_id: req.instance_id.clone(),
+                    client_id: client_id.to_string(),
+                    client_host: client_host.to_string(),
+                    member_epoch: 0,
+                    rebalance_timeout_ms: req.rebalance_timeout_ms,
+                    server_assignor,
+                    subscribed_topics,
+                    owned_partitions,
+                    target_assignment: BTreeMap::new(),
+                    last_sent_assignment: None,
+                    last_heartbeat: Instant::now(),
+                },
+            );
+            need_recompute = true;
+            force_bump = true;
+            assigned_id
+        } else {
+            let Some(member) = group.members.get_mut(&req.member_id) else {
+                return ConsumerGroupHeartbeatResponse {
+                    throttle_time_ms: 0,
+                    error_code: KafkaErrorCode::UnknownMemberId,
+                    error_message: Some(format!("Unknown member '{}'", req.member_id)),
+                    member_id: Some(req.member_id.clone()),
+                    member_epoch: 0,
+                    heartbeat_interval_ms: KIP848_HEARTBEAT_INTERVAL_MS,
+                    assignment: None,
+                };
+            };
+
+            if req.member_epoch != member.member_epoch {
+                return ConsumerGroupHeartbeatResponse {
+                    throttle_time_ms: 0,
+                    error_code: KafkaErrorCode::FencedMemberEpoch,
+                    error_message: Some(format!(
+                        "Member '{}' sent epoch {}, expected {}",
+                        req.member_id, req.member_epoch, member.member_epoch
+                    )),
+                    member_id: Some(req.member_id.clone()),
+                    member_epoch: member.member_epoch,
+                    heartbeat_interval_ms: KIP848_HEARTBEAT_INTERVAL_MS,
+                    assignment: None,
+                };
+            }
+
+            member.last_heartbeat = Instant::now();
+            if req.rebalance_timeout_ms >= 0 {
+                member.rebalance_timeout_ms = req.rebalance_timeout_ms;
+            }
+            if let Some(ref assignor) = req.server_assignor {
+                let normalized = if assignor.is_empty() {
+                    "uniform".to_string()
+                } else {
+                    assignor.clone()
+                };
+                if member.server_assignor != normalized {
+                    member.server_assignor = normalized;
+                    need_recompute = true;
+                }
+            }
+            if let Some(ref topics) = req.subscribed_topic_names {
+                let new_subs: BTreeSet<String> = topics.iter().cloned().collect();
+                if member.subscribed_topics != new_subs {
+                    member.subscribed_topics = new_subs;
+                    need_recompute = true;
+                }
+            }
+            if let Some(ref tps) = req.topic_partitions {
+                member.owned_partitions = wire_tps_to_map(tps);
+            }
+            req.member_id.clone()
+        };
+
+        if need_recompute && group.recompute_target_assignments(cluster, force_bump) {
+            self.bump_version();
+        }
+
+        let reconciled = group.reconciled_assignment_for(&member_id);
+        let group_epoch = group.group_epoch.max(1);
+
+        let member = group.members.get_mut(&member_id).unwrap();
+        let reached_target = reconciled == member.target_assignment;
+        let new_epoch = if reached_target {
+            group_epoch
+        } else {
+            member.member_epoch.max(1)
+        };
+        let epoch_changed = new_epoch != member.member_epoch;
+        member.member_epoch = new_epoch;
+
+        let assignment_changed =
+            is_joining || member.last_sent_assignment.as_ref() != Some(&reconciled);
+        let wire_assignment = if assignment_changed {
+            member.last_sent_assignment = Some(reconciled.clone());
+            Some(map_to_wire_assignment(&reconciled))
+        } else {
+            None
+        };
+
+        if is_joining || epoch_changed {
+            self.bump_version();
+        }
+
+        ConsumerGroupHeartbeatResponse {
+            throttle_time_ms: 0,
+            error_code: KafkaErrorCode::None,
+            error_message: None,
+            member_id: Some(member_id),
+            member_epoch: new_epoch,
+            heartbeat_interval_ms: KIP848_HEARTBEAT_INTERVAL_MS,
+            assignment: wire_assignment,
         }
     }
 
@@ -942,6 +1494,16 @@ impl GroupCoordinator {
 
     /// Commits consumer offset for a topic partition.
     pub fn commit_offset(&self, group_id: &str, tp: TopicPartition, offset: i64) {
+        {
+            let mut k_groups = self.kip848_groups.write();
+            if let Some(kg) = k_groups.get_mut(group_id) {
+                let changed = kg.offsets.insert(tp, offset) != Some(offset);
+                if changed {
+                    self.bump_version();
+                }
+                return;
+            }
+        }
         let mut groups = self.groups.write();
         let existed = groups.contains_key(group_id);
         let group = groups
@@ -955,6 +1517,12 @@ impl GroupCoordinator {
 
     /// Retrieves committed consumer offset for a topic partition.
     pub fn fetch_offset(&self, group_id: &str, tp: &TopicPartition) -> Option<i64> {
+        {
+            let k_groups = self.kip848_groups.read();
+            if let Some(kg) = k_groups.get(group_id) {
+                return kg.offsets.get(tp).copied();
+            }
+        }
         let groups = self.groups.read();
         groups
             .get(group_id)
@@ -963,11 +1531,26 @@ impl GroupCoordinator {
 
     /// Retrieves all committed offsets for a group, grouped by topic name.
     pub fn fetch_all_offsets(&self, group_id: &str) -> Vec<(String, Vec<(i32, i64)>)> {
+        let mut by_topic: BTreeMap<String, Vec<(i32, i64)>> = BTreeMap::new();
+        {
+            let k_groups = self.kip848_groups.read();
+            if let Some(kg) = k_groups.get(group_id) {
+                for (tp, &offset) in &kg.offsets {
+                    by_topic
+                        .entry(tp.topic.clone())
+                        .or_default()
+                        .push((tp.partition, offset));
+                }
+                for parts in by_topic.values_mut() {
+                    parts.sort_by_key(|(p, _)| *p);
+                }
+                return by_topic.into_iter().collect();
+            }
+        }
         let groups = self.groups.read();
         let Some(group) = groups.get(group_id) else {
             return Vec::new();
         };
-        let mut by_topic: BTreeMap<String, Vec<(i32, i64)>> = BTreeMap::new();
         for (tp, &offset) in &group.offsets {
             by_topic
                 .entry(tp.topic.clone())
@@ -982,20 +1565,26 @@ impl GroupCoordinator {
 
     pub fn reset(&self) {
         let mut groups = self.groups.write();
-        if !groups.is_empty() {
+        let mut k_groups = self.kip848_groups.write();
+        if !groups.is_empty() || !k_groups.is_empty() {
             groups.clear();
+            k_groups.clear();
             self.bump_version();
         }
     }
 
     pub fn group_count(&self) -> usize {
-        self.groups.read().len()
+        self.groups.read().len() + self.kip848_groups.read().len()
     }
 
     pub fn dump_group_snapshots(&self) -> Vec<crate::state::ConsumerGroupSnapshot> {
         let groups = self.groups.read();
-        let mut snapshots = Vec::with_capacity(groups.len());
+        let k_groups = self.kip848_groups.read();
+        let mut snapshots = Vec::with_capacity(groups.len() + k_groups.len());
         for (gid, g) in groups.iter() {
+            if k_groups.contains_key(gid) {
+                continue;
+            }
             let mut offsets = HashMap::new();
             for (tp, off) in &g.offsets {
                 offsets.insert(format!("{}:{}", tp.topic, tp.partition), *off);
@@ -1008,15 +1597,34 @@ impl GroupCoordinator {
                 offsets,
             });
         }
+        for (gid, kg) in k_groups.iter() {
+            let mut offsets = HashMap::new();
+            for (tp, off) in &kg.offsets {
+                offsets.insert(format!("{}:{}", tp.topic, tp.partition), *off);
+            }
+            snapshots.push(crate::state::ConsumerGroupSnapshot {
+                group_id: gid.clone(),
+                state: kg.state_str().to_string(),
+                generation_id: kg.group_epoch,
+                leader_id: None,
+                offsets,
+            });
+        }
         snapshots
     }
 
     /// Lists all active consumer groups and their protocol types.
     pub fn list_groups(&self) -> Vec<(String, String)> {
         let groups = self.groups.read();
-        let mut list = Vec::with_capacity(groups.len());
+        let k_groups = self.kip848_groups.read();
+        let mut list = Vec::with_capacity(groups.len() + k_groups.len());
         for (gid, g) in groups.iter() {
-            list.push((gid.clone(), g.protocol_type.clone()));
+            if !k_groups.contains_key(gid) {
+                list.push((gid.clone(), g.protocol_type.clone()));
+            }
+        }
+        for gid in k_groups.keys() {
+            list.push((gid.clone(), "consumer".to_string()));
         }
         list
     }
@@ -1024,10 +1632,31 @@ impl GroupCoordinator {
     /// Describes metadata, state, and members for the requested groups.
     pub fn describe_groups(&self, group_ids: &[String]) -> Vec<DescribedGroup> {
         let groups = self.groups.read();
+        let k_groups = self.kip848_groups.read();
         let mut result = Vec::with_capacity(group_ids.len());
 
         for gid in group_ids {
-            if let Some(g) = groups.get(gid) {
+            if let Some(kg) = k_groups.get(gid) {
+                let members = kg
+                    .members
+                    .values()
+                    .map(|m| DescribedGroupMember {
+                        member_id: m.member_id.clone(),
+                        client_id: m.client_id.clone(),
+                        client_host: m.client_host.clone(),
+                        member_metadata: Bytes::new(),
+                        member_assignment: Bytes::new(),
+                    })
+                    .collect();
+                result.push(DescribedGroup {
+                    error_code: KafkaErrorCode::None,
+                    group_id: gid.clone(),
+                    group_state: kg.state_str().to_string(),
+                    protocol_type: "consumer".to_string(),
+                    protocol_data: kg.assignor_name.clone(),
+                    members,
+                });
+            } else if let Some(g) = groups.get(gid) {
                 let state_str = match g.state {
                     GroupState::Empty => "Empty",
                     GroupState::PreparingRebalance => "PreparingRebalance",
@@ -1072,9 +1701,20 @@ impl GroupCoordinator {
     /// Deletes consumer groups. Only groups in Empty or Dead state can be deleted.
     pub fn delete_groups(&self, group_ids: &[String]) -> Vec<(String, KafkaErrorCode)> {
         let mut groups = self.groups.write();
+        let mut k_groups = self.kip848_groups.write();
         let mut results = Vec::with_capacity(group_ids.len());
 
         for gid in group_ids {
+            if let Some(kg) = k_groups.get(gid) {
+                if !kg.members.is_empty() {
+                    results.push((gid.clone(), KafkaErrorCode::NonEmptyGroup));
+                } else {
+                    k_groups.remove(gid);
+                    self.bump_version();
+                    results.push((gid.clone(), KafkaErrorCode::None));
+                }
+                continue;
+            }
             match groups.get(gid) {
                 None => {
                     results.push((gid.clone(), KafkaErrorCode::GroupIdNotFound));

@@ -100,6 +100,7 @@ fn bench_fetch_codec(c: &mut Criterion) {
     let resp = FetchResponse {
         throttle_time_ms: 0,
         error_code: KafkaErrorCode::None,
+        session_id: 0,
         responses: vec![FetchTopicResponse {
             topic: "telemetry".to_string(),
             partitions: vec![FetchPartitionResponse {

@@ -85,6 +85,7 @@ fn bench_network_saturation_100_partitions(c: &mut Criterion) {
                         partition_max_bytes: 65536,
                     }],
                 }],
+                ..Default::default()
             };
             let mut body_buf = bytes::BytesMut::new();
             req.encode(&mut body_buf, 0);

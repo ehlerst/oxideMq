@@ -67,8 +67,8 @@ impl ApiVersionsResponse {
             ApiVersionKey {
                 api_key: 1,
                 min_version: 0,
-                max_version: 6,
-            }, // Fetch
+                max_version: 11,
+            }, // Fetch (KIP-227 incremental fetch sessions v7..=v11)
             ApiVersionKey {
                 api_key: 2,
                 min_version: 0,
@@ -77,8 +77,8 @@ impl ApiVersionsResponse {
             ApiVersionKey {
                 api_key: 3,
                 min_version: 0,
-                max_version: 7,
-            }, // Metadata
+                max_version: 12,
+            }, // Metadata (KIP-516 topic UUIDs v10..=v12)
             ApiVersionKey {
                 api_key: 8,
                 min_version: 0,
@@ -209,6 +209,11 @@ impl ApiVersionsResponse {
                 min_version: 0,
                 max_version: 2,
             }, // DeleteGroups
+            ApiVersionKey {
+                api_key: 68,
+                min_version: 0,
+                max_version: 0,
+            }, // ConsumerGroupHeartbeat (KIP-848)
             // Added for Kafka protocol compliance
             ApiVersionKey {
                 api_key: 4,
@@ -846,11 +851,58 @@ impl ControlledShutdownResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MetadataRequest {
     pub topics: Option<Vec<String>>,
+    pub topic_ids: Vec<[u8; 16]>,
     pub allow_auto_topic_creation: bool,
 }
 
 impl MetadataRequest {
-    pub fn decode(src: &mut Bytes, _version: i16) -> Result<Self> {
+    pub fn decode(src: &mut Bytes, version: i16) -> Result<Self> {
+        if version >= 9 {
+            // Flexible version (v9..=v12)
+            let topic_count = KafkaDecoder::read_compact_array_len(src)?;
+            let mut topic_ids = Vec::new();
+            let topics = match topic_count {
+                None => None,
+                Some(count) => {
+                    let mut names = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let tid = if version >= 10 {
+                            KafkaDecoder::read_uuid(src)?
+                        } else {
+                            [0u8; 16]
+                        };
+                        let name = KafkaDecoder::read_compact_string(src)?;
+                        KafkaDecoder::skip_tagged_fields(src)?;
+                        if let Some(n) = name {
+                            names.push(n);
+                        } else if tid != [0u8; 16] {
+                            topic_ids.push(tid);
+                        }
+                    }
+                    Some(names)
+                }
+            };
+            let allow_auto = if src.has_remaining() {
+                src.get_u8() != 0
+            } else {
+                true
+            };
+            if version <= 10 && src.has_remaining() {
+                let _include_cluster_auth_ops = src.get_u8();
+            }
+            if src.has_remaining() {
+                let _include_topic_auth_ops = src.get_u8();
+            }
+            if src.has_remaining() {
+                KafkaDecoder::skip_tagged_fields(src)?;
+            }
+            return Ok(Self {
+                topics,
+                topic_ids,
+                allow_auto_topic_creation: allow_auto,
+            });
+        }
+
         if src.len() < 4 {
             return Ok(Self::default());
         }
@@ -866,18 +918,61 @@ impl MetadataRequest {
             }
             Some(t_vec)
         };
-        let allow_auto = if src.has_remaining() {
+        let allow_auto = if version >= 4 && src.has_remaining() {
             src.get_u8() != 0
         } else {
             true
         };
+        if version >= 8 && src.len() >= 2 {
+            let _include_cluster_auth_ops = src.get_u8();
+            let _include_topic_auth_ops = src.get_u8();
+        }
         Ok(Self {
             topics,
+            topic_ids: Vec::new(),
             allow_auto_topic_creation: allow_auto,
         })
     }
 
-    pub fn encode(&self, dst: &mut BytesMut, _version: i16) {
+    pub fn encode(&self, dst: &mut BytesMut, version: i16) {
+        if version >= 9 {
+            match &self.topics {
+                Some(t_vec) => {
+                    let total = t_vec.len()
+                        + if version >= 10 {
+                            self.topic_ids.len()
+                        } else {
+                            0
+                        };
+                    KafkaEncoder::write_compact_array_len(dst, Some(total));
+                    for t in t_vec {
+                        if version >= 10 {
+                            KafkaEncoder::write_uuid(dst, &[0u8; 16]);
+                        }
+                        KafkaEncoder::write_compact_string(dst, Some(t));
+                        KafkaEncoder::write_empty_tagged_fields(dst);
+                    }
+                    if version >= 10 {
+                        for tid in &self.topic_ids {
+                            KafkaEncoder::write_uuid(dst, tid);
+                            KafkaEncoder::write_compact_string(dst, None);
+                            KafkaEncoder::write_empty_tagged_fields(dst);
+                        }
+                    }
+                }
+                None => {
+                    KafkaEncoder::write_compact_array_len(dst, None);
+                }
+            }
+            dst.put_u8(self.allow_auto_topic_creation as u8);
+            if version <= 10 {
+                dst.put_u8(0); // include_cluster_authorized_operations
+            }
+            dst.put_u8(0); // include_topic_authorized_operations
+            KafkaEncoder::write_empty_tagged_fields(dst);
+            return;
+        }
+
         match &self.topics {
             Some(t_vec) => {
                 dst.put_i32(t_vec.len() as i32);
@@ -889,7 +984,13 @@ impl MetadataRequest {
                 dst.put_i32(-1);
             }
         }
-        dst.put_u8(self.allow_auto_topic_creation as u8);
+        if version >= 4 {
+            dst.put_u8(self.allow_auto_topic_creation as u8);
+        }
+        if version >= 8 {
+            dst.put_u8(0); // include_cluster_authorized_operations
+            dst.put_u8(0); // include_topic_authorized_operations
+        }
     }
 }
 
@@ -915,6 +1016,7 @@ pub struct PartitionMetadata {
 pub struct TopicMetadata {
     pub error_code: KafkaErrorCode,
     pub name: String,
+    pub topic_id: [u8; 16],
     pub is_internal: bool,
     pub partitions: Vec<PartitionMetadata>,
 }
@@ -930,6 +1032,59 @@ pub struct MetadataResponse {
 
 impl MetadataResponse {
     pub fn encode(&self, dst: &mut BytesMut, version: i16) {
+        if version >= 9 {
+            // Flexible version (v9..=v12)
+            dst.put_i32(self.throttle_time_ms);
+            KafkaEncoder::write_compact_array_len(dst, Some(self.brokers.len()));
+            for b in &self.brokers {
+                dst.put_i32(b.node_id);
+                KafkaEncoder::write_compact_string(dst, Some(&b.host));
+                dst.put_i32(b.port);
+                KafkaEncoder::write_compact_string(dst, b.rack.as_deref());
+                KafkaEncoder::write_empty_tagged_fields(dst);
+            }
+            KafkaEncoder::write_compact_string(dst, self.cluster_id.as_deref());
+            dst.put_i32(self.controller_id);
+
+            KafkaEncoder::write_compact_array_len(dst, Some(self.topics.len()));
+            for t in &self.topics {
+                dst.put_i16(t.error_code.code());
+                if version >= 12 && t.name.is_empty() {
+                    KafkaEncoder::write_compact_string(dst, None);
+                } else {
+                    KafkaEncoder::write_compact_string(dst, Some(&t.name));
+                }
+                if version >= 10 {
+                    KafkaEncoder::write_uuid(dst, &t.topic_id);
+                }
+                dst.put_u8(t.is_internal as u8);
+                KafkaEncoder::write_compact_array_len(dst, Some(t.partitions.len()));
+                for p in &t.partitions {
+                    dst.put_i16(p.error_code.code());
+                    dst.put_i32(p.partition_index);
+                    dst.put_i32(p.leader_id);
+                    dst.put_i32(p.leader_epoch);
+                    KafkaEncoder::write_compact_array_len(dst, Some(p.replica_nodes.len()));
+                    for r in &p.replica_nodes {
+                        dst.put_i32(*r);
+                    }
+                    KafkaEncoder::write_compact_array_len(dst, Some(p.isr_nodes.len()));
+                    for isr in &p.isr_nodes {
+                        dst.put_i32(*isr);
+                    }
+                    KafkaEncoder::write_compact_array_len(dst, Some(0)); // offline_replicas
+                    KafkaEncoder::write_empty_tagged_fields(dst);
+                }
+                dst.put_i32(i32::MIN); // topic_authorized_operations (-2147483648 = not requested)
+                KafkaEncoder::write_empty_tagged_fields(dst);
+            }
+            if version <= 10 {
+                dst.put_i32(i32::MIN); // cluster_authorized_operations (removed in v11)
+            }
+            KafkaEncoder::write_empty_tagged_fields(dst);
+            return;
+        }
+
         if version >= 3 {
             dst.put_i32(self.throttle_time_ms);
         }
@@ -977,10 +1132,103 @@ impl MetadataResponse {
                     dst.put_i32(0); // offline_replicas count = 0
                 }
             }
+            if version >= 8 {
+                dst.put_i32(i32::MIN); // topic_authorized_operations
+            }
+        }
+        if version >= 8 {
+            dst.put_i32(i32::MIN); // cluster_authorized_operations
         }
     }
 
     pub fn decode(src: &mut Bytes, version: i16) -> Result<Self> {
+        if version >= 9 {
+            let throttle_time_ms = src.get_i32();
+            let broker_count = KafkaDecoder::read_compact_array_len(src)?.unwrap_or(0);
+            let mut brokers = Vec::with_capacity(broker_count);
+            for _ in 0..broker_count {
+                let node_id = src.get_i32();
+                let host = KafkaDecoder::read_compact_string(src)?.unwrap_or_default();
+                let port = src.get_i32();
+                let rack = KafkaDecoder::read_compact_string(src)?;
+                KafkaDecoder::skip_tagged_fields(src)?;
+                brokers.push(BrokerMetadata {
+                    node_id,
+                    host,
+                    port,
+                    rack,
+                });
+            }
+            let cluster_id = KafkaDecoder::read_compact_string(src)?;
+            let controller_id = src.get_i32();
+
+            let topic_count = KafkaDecoder::read_compact_array_len(src)?.unwrap_or(0);
+            let mut topics = Vec::with_capacity(topic_count);
+            for _ in 0..topic_count {
+                let error_code = KafkaErrorCode::from_i16(src.get_i16());
+                let name = KafkaDecoder::read_compact_string(src)?.unwrap_or_default();
+                let topic_id = if version >= 10 {
+                    KafkaDecoder::read_uuid(src)?
+                } else {
+                    [0u8; 16]
+                };
+                let is_internal = src.get_u8() != 0;
+                let part_count = KafkaDecoder::read_compact_array_len(src)?.unwrap_or(0);
+                let mut partitions = Vec::with_capacity(part_count);
+                for _ in 0..part_count {
+                    let p_err = KafkaErrorCode::from_i16(src.get_i16());
+                    let partition_index = src.get_i32();
+                    let leader_id = src.get_i32();
+                    let leader_epoch = src.get_i32();
+                    let r_count = KafkaDecoder::read_compact_array_len(src)?.unwrap_or(0);
+                    let mut replica_nodes = Vec::with_capacity(r_count);
+                    for _ in 0..r_count {
+                        replica_nodes.push(src.get_i32());
+                    }
+                    let i_count = KafkaDecoder::read_compact_array_len(src)?.unwrap_or(0);
+                    let mut isr_nodes = Vec::with_capacity(i_count);
+                    for _ in 0..i_count {
+                        isr_nodes.push(src.get_i32());
+                    }
+                    let o_count = KafkaDecoder::read_compact_array_len(src)?.unwrap_or(0);
+                    for _ in 0..o_count {
+                        let _ = src.get_i32();
+                    }
+                    KafkaDecoder::skip_tagged_fields(src)?;
+                    partitions.push(PartitionMetadata {
+                        error_code: p_err,
+                        partition_index,
+                        leader_id,
+                        leader_epoch,
+                        replica_nodes,
+                        isr_nodes,
+                    });
+                }
+                let _topic_auth_ops = src.get_i32();
+                KafkaDecoder::skip_tagged_fields(src)?;
+                topics.push(TopicMetadata {
+                    error_code,
+                    name,
+                    topic_id,
+                    is_internal,
+                    partitions,
+                });
+            }
+            if version <= 10 && src.len() >= 4 {
+                let _cluster_auth_ops = src.get_i32();
+            }
+            if src.has_remaining() {
+                KafkaDecoder::skip_tagged_fields(src)?;
+            }
+            return Ok(Self {
+                throttle_time_ms,
+                brokers,
+                cluster_id,
+                controller_id,
+                topics,
+            });
+        }
+
         let throttle_time_ms = if version >= 3 { src.get_i32() } else { 0 };
 
         let broker_count = src.get_i32() as usize;
@@ -1057,12 +1305,20 @@ impl MetadataResponse {
                 });
             }
 
+            if version >= 8 && src.len() >= 4 {
+                let _topic_auth_ops = src.get_i32();
+            }
+
             topics.push(TopicMetadata {
                 error_code,
                 name,
+                topic_id: [0u8; 16],
                 is_internal,
                 partitions,
             });
+        }
+        if version >= 8 && src.len() >= 4 {
+            let _cluster_auth_ops = src.get_i32();
         }
 
         Ok(Self {
@@ -1599,12 +1855,22 @@ pub struct FetchTopic {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgottenTopic {
+    pub topic: String,
+    pub partitions: Vec<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FetchRequest {
     pub max_wait_ms: i32,
     pub min_bytes: i32,
     pub max_bytes: i32,
     pub isolation_level: i8,
+    pub session_id: i32,
+    pub session_epoch: i32,
     pub topics: Vec<FetchTopic>,
+    pub forgotten_topics_data: Vec<ForgottenTopic>,
+    pub rack_id: String,
 }
 
 impl FetchRequest {
@@ -1619,17 +1885,18 @@ impl FetchRequest {
         };
 
         let isolation_level = if version >= 4 { src.get_i8() } else { 0 };
-        if version >= 7 {
-            let _session_id = src.get_i32();
-            let _session_epoch = src.get_i32();
-        }
+        let (session_id, session_epoch) = if version >= 7 {
+            (src.get_i32(), src.get_i32())
+        } else {
+            (0, -1)
+        };
 
-        let topic_count = src.get_i32() as usize;
+        let topic_count = src.get_i32().max(0) as usize;
         let mut topics = Vec::with_capacity(topic_count);
 
         for _ in 0..topic_count {
             let topic = KafkaDecoder::read_string(src)?.unwrap_or_default();
-            let p_count = src.get_i32() as usize;
+            let p_count = src.get_i32().max(0) as usize;
             let mut partitions = Vec::with_capacity(p_count);
 
             for _ in 0..p_count {
@@ -1651,12 +1918,37 @@ impl FetchRequest {
             topics.push(FetchTopic { topic, partitions });
         }
 
+        let mut forgotten_topics_data = Vec::new();
+        if version >= 7 && src.len() >= 4 {
+            let forgotten_count = src.get_i32().max(0) as usize;
+            forgotten_topics_data.reserve(forgotten_count);
+            for _ in 0..forgotten_count {
+                let topic = KafkaDecoder::read_string(src)?.unwrap_or_default();
+                let p_count = src.get_i32().max(0) as usize;
+                let mut partitions = Vec::with_capacity(p_count);
+                for _ in 0..p_count {
+                    partitions.push(src.get_i32());
+                }
+                forgotten_topics_data.push(ForgottenTopic { topic, partitions });
+            }
+        }
+
+        let rack_id = if version >= 11 && src.len() >= 2 {
+            KafkaDecoder::read_string(src)?.unwrap_or_default()
+        } else {
+            String::new()
+        };
+
         Ok(Self {
             max_wait_ms,
             min_bytes,
             max_bytes,
             isolation_level,
+            session_id,
+            session_epoch,
             topics,
+            forgotten_topics_data,
+            rack_id,
         })
     }
 
@@ -1671,8 +1963,8 @@ impl FetchRequest {
             dst.put_i8(self.isolation_level);
         }
         if version >= 7 {
-            dst.put_i32(0); // session_id
-            dst.put_i32(0); // session_epoch
+            dst.put_i32(self.session_id);
+            dst.put_i32(self.session_epoch);
         }
 
         dst.put_i32(self.topics.len() as i32);
@@ -1682,14 +1974,29 @@ impl FetchRequest {
             for p in &t.partitions {
                 dst.put_i32(p.partition);
                 if version >= 9 {
-                    dst.put_i32(-1); // leader_epoch
+                    dst.put_i32(-1); // current_leader_epoch
                 }
                 dst.put_i64(p.fetch_offset);
                 if version >= 5 {
-                    dst.put_i64(0); // log_start_offset
+                    dst.put_i64(-1); // log_start_offset
                 }
                 dst.put_i32(p.partition_max_bytes);
             }
+        }
+
+        if version >= 7 {
+            dst.put_i32(self.forgotten_topics_data.len() as i32);
+            for ft in &self.forgotten_topics_data {
+                KafkaEncoder::write_string(dst, Some(&ft.topic));
+                dst.put_i32(ft.partitions.len() as i32);
+                for &p in &ft.partitions {
+                    dst.put_i32(p);
+                }
+            }
+        }
+
+        if version >= 11 {
+            KafkaEncoder::write_string(dst, Some(&self.rack_id));
         }
     }
 }
@@ -1722,10 +2029,11 @@ pub struct FetchTopicResponse {
     pub partitions: Vec<FetchPartitionResponse>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FetchResponse {
     pub throttle_time_ms: i32,
     pub error_code: KafkaErrorCode,
+    pub session_id: i32,
     pub responses: Vec<FetchTopicResponse>,
 }
 
@@ -1736,7 +2044,7 @@ impl FetchResponse {
         }
         if version >= 7 {
             dst.put_i16(self.error_code.code());
-            dst.put_i32(0); // session_id
+            dst.put_i32(self.session_id);
         }
 
         dst.put_i32(self.responses.len() as i32);
@@ -1749,8 +2057,15 @@ impl FetchResponse {
                 dst.put_i64(p.high_watermark);
                 if version >= 4 {
                     dst.put_i64(p.last_stable_offset);
+                }
+                if version >= 5 {
                     dst.put_i64(0); // log_start_offset
+                }
+                if version >= 4 {
                     dst.put_i32(-1); // aborted_transactions array (-1 = empty/null)
+                }
+                if version >= 11 {
+                    dst.put_i32(-1); // preferred_read_replica (-1 = none)
                 }
                 KafkaEncoder::write_bytes(dst, Some(&p.records));
             }
@@ -1759,20 +2074,20 @@ impl FetchResponse {
 
     pub fn decode(src: &mut Bytes, version: i16) -> Result<Self> {
         let throttle_time_ms = if version >= 1 { src.get_i32() } else { 0 };
-        let error_code = if version >= 7 {
+        let (error_code, session_id) = if version >= 7 {
             let code = KafkaErrorCode::from_i16(src.get_i16());
-            let _session_id = src.get_i32();
-            code
+            let sid = src.get_i32();
+            (code, sid)
         } else {
-            KafkaErrorCode::None
+            (KafkaErrorCode::None, 0)
         };
 
-        let topic_count = src.get_i32() as usize;
+        let topic_count = src.get_i32().max(0) as usize;
         let mut responses = Vec::with_capacity(topic_count);
 
         for _ in 0..topic_count {
             let topic = KafkaDecoder::read_string(src)?.unwrap_or_default();
-            let p_count = src.get_i32() as usize;
+            let p_count = src.get_i32().max(0) as usize;
             let mut partitions = Vec::with_capacity(p_count);
 
             for _ in 0..p_count {
@@ -1781,7 +2096,9 @@ impl FetchResponse {
                 let high_watermark = src.get_i64();
                 let last_stable_offset = if version >= 4 {
                     let lso = src.get_i64();
-                    let _log_start = src.get_i64();
+                    if version >= 5 {
+                        let _log_start = src.get_i64();
+                    }
                     let aborted_count = src.get_i32();
                     if aborted_count > 0 {
                         for _ in 0..aborted_count {
@@ -1793,6 +2110,9 @@ impl FetchResponse {
                 } else {
                     high_watermark
                 };
+                if version >= 11 {
+                    let _preferred_read_replica = src.get_i32();
+                }
 
                 let records = KafkaDecoder::read_bytes(src)?.unwrap_or_default();
 
@@ -1810,6 +2130,7 @@ impl FetchResponse {
         Ok(Self {
             throttle_time_ms,
             error_code,
+            session_id,
             responses,
         })
     }
@@ -5800,6 +6121,248 @@ impl CreatePartitionsResponse {
     }
 }
 
+// ==========================================
+// ConsumerGroupHeartbeat (Key 68, KIP-848)
+// ==========================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsumerGroupHeartbeatTopicPartitions {
+    pub topic_id: [u8; 16],
+    pub partitions: Vec<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConsumerGroupHeartbeatAssignment {
+    pub topic_partitions: Vec<ConsumerGroupHeartbeatTopicPartitions>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConsumerGroupHeartbeatRequest {
+    pub group_id: String,
+    pub member_id: String,
+    pub member_epoch: i32,
+    pub instance_id: Option<String>,
+    pub rack_id: Option<String>,
+    pub rebalance_timeout_ms: i32,
+    pub subscribed_topic_names: Option<Vec<String>>,
+    pub server_assignor: Option<String>,
+    pub topic_partitions: Option<Vec<ConsumerGroupHeartbeatTopicPartitions>>,
+}
+
+impl ConsumerGroupHeartbeatRequest {
+    pub fn decode(src: &mut Bytes, _version: i16) -> Result<Self> {
+        let group_id = KafkaDecoder::read_compact_string(src)?.unwrap_or_default();
+        let member_id = KafkaDecoder::read_compact_string(src)?.unwrap_or_default();
+        if src.len() < 4 {
+            return Err(OxideMqError::Protocol(
+                "Truncated ConsumerGroupHeartbeatRequest member_epoch".into(),
+            ));
+        }
+        let member_epoch = src.get_i32();
+        let instance_id = KafkaDecoder::read_compact_string(src)?;
+        let rack_id = KafkaDecoder::read_compact_string(src)?;
+        if src.len() < 4 {
+            return Err(OxideMqError::Protocol(
+                "Truncated ConsumerGroupHeartbeatRequest rebalance_timeout_ms".into(),
+            ));
+        }
+        let rebalance_timeout_ms = src.get_i32();
+
+        let subscribed_topic_names = match KafkaDecoder::read_compact_array_len(src)? {
+            None => None,
+            Some(count) => {
+                let mut topics = Vec::with_capacity(count);
+                for _ in 0..count {
+                    if let Some(t) = KafkaDecoder::read_compact_string(src)? {
+                        topics.push(t);
+                    }
+                }
+                Some(topics)
+            }
+        };
+
+        let server_assignor = KafkaDecoder::read_compact_string(src)?;
+
+        let topic_partitions = match KafkaDecoder::read_compact_array_len(src)? {
+            None => None,
+            Some(count) => {
+                let mut tps = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let topic_id = KafkaDecoder::read_uuid(src)?;
+                    let p_count = KafkaDecoder::read_compact_array_len(src)?.unwrap_or(0);
+                    let mut partitions = Vec::with_capacity(p_count);
+                    for _ in 0..p_count {
+                        if src.len() < 4 {
+                            return Err(OxideMqError::Protocol(
+                                "Truncated ConsumerGroupHeartbeatRequest partition".into(),
+                            ));
+                        }
+                        partitions.push(src.get_i32());
+                    }
+                    KafkaDecoder::skip_tagged_fields(src)?;
+                    tps.push(ConsumerGroupHeartbeatTopicPartitions {
+                        topic_id,
+                        partitions,
+                    });
+                }
+                Some(tps)
+            }
+        };
+
+        if src.has_remaining() {
+            KafkaDecoder::skip_tagged_fields(src)?;
+        }
+
+        Ok(Self {
+            group_id,
+            member_id,
+            member_epoch,
+            instance_id,
+            rack_id,
+            rebalance_timeout_ms,
+            subscribed_topic_names,
+            server_assignor,
+            topic_partitions,
+        })
+    }
+
+    pub fn encode(&self, dst: &mut BytesMut, _version: i16) {
+        KafkaEncoder::write_compact_string(dst, Some(&self.group_id));
+        KafkaEncoder::write_compact_string(dst, Some(&self.member_id));
+        dst.put_i32(self.member_epoch);
+        KafkaEncoder::write_compact_string(dst, self.instance_id.as_deref());
+        KafkaEncoder::write_compact_string(dst, self.rack_id.as_deref());
+        dst.put_i32(self.rebalance_timeout_ms);
+
+        match &self.subscribed_topic_names {
+            None => KafkaEncoder::write_compact_array_len(dst, None),
+            Some(topics) => {
+                KafkaEncoder::write_compact_array_len(dst, Some(topics.len()));
+                for t in topics {
+                    KafkaEncoder::write_compact_string(dst, Some(t));
+                }
+            }
+        }
+
+        KafkaEncoder::write_compact_string(dst, self.server_assignor.as_deref());
+
+        match &self.topic_partitions {
+            None => KafkaEncoder::write_compact_array_len(dst, None),
+            Some(tps) => {
+                KafkaEncoder::write_compact_array_len(dst, Some(tps.len()));
+                for tp in tps {
+                    KafkaEncoder::write_uuid(dst, &tp.topic_id);
+                    KafkaEncoder::write_compact_array_len(dst, Some(tp.partitions.len()));
+                    for &p in &tp.partitions {
+                        dst.put_i32(p);
+                    }
+                    KafkaEncoder::write_empty_tagged_fields(dst);
+                }
+            }
+        }
+
+        KafkaEncoder::write_empty_tagged_fields(dst);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConsumerGroupHeartbeatResponse {
+    pub throttle_time_ms: i32,
+    pub error_code: KafkaErrorCode,
+    pub error_message: Option<String>,
+    pub member_id: Option<String>,
+    pub member_epoch: i32,
+    pub heartbeat_interval_ms: i32,
+    pub assignment: Option<ConsumerGroupHeartbeatAssignment>,
+}
+
+impl ConsumerGroupHeartbeatResponse {
+    pub fn decode(src: &mut Bytes, _version: i16) -> Result<Self> {
+        if src.len() < 6 {
+            return Err(OxideMqError::Protocol(
+                "Truncated ConsumerGroupHeartbeatResponse".into(),
+            ));
+        }
+        let throttle_time_ms = src.get_i32();
+        let error_code = KafkaErrorCode::from_i16(src.get_i16());
+        let error_message = KafkaDecoder::read_compact_string(src)?;
+        let member_id = KafkaDecoder::read_compact_string(src)?;
+        if src.len() < 9 {
+            return Err(OxideMqError::Protocol(
+                "Truncated ConsumerGroupHeartbeatResponse body".into(),
+            ));
+        }
+        let member_epoch = src.get_i32();
+        let heartbeat_interval_ms = src.get_i32();
+
+        // Nullable struct marker in Kafka flexible protocol: -1 = null, 1 = present
+        let assignment_present = src.get_i8();
+        let assignment = if assignment_present < 0 {
+            None
+        } else {
+            let count = KafkaDecoder::read_compact_array_len(src)?.unwrap_or(0);
+            let mut topic_partitions = Vec::with_capacity(count);
+            for _ in 0..count {
+                let topic_id = KafkaDecoder::read_uuid(src)?;
+                let p_count = KafkaDecoder::read_compact_array_len(src)?.unwrap_or(0);
+                let mut partitions = Vec::with_capacity(p_count);
+                for _ in 0..p_count {
+                    partitions.push(src.get_i32());
+                }
+                KafkaDecoder::skip_tagged_fields(src)?;
+                topic_partitions.push(ConsumerGroupHeartbeatTopicPartitions {
+                    topic_id,
+                    partitions,
+                });
+            }
+            KafkaDecoder::skip_tagged_fields(src)?;
+            Some(ConsumerGroupHeartbeatAssignment { topic_partitions })
+        };
+
+        if src.has_remaining() {
+            KafkaDecoder::skip_tagged_fields(src)?;
+        }
+
+        Ok(Self {
+            throttle_time_ms,
+            error_code,
+            error_message,
+            member_id,
+            member_epoch,
+            heartbeat_interval_ms,
+            assignment,
+        })
+    }
+
+    pub fn encode(&self, dst: &mut BytesMut, _version: i16) {
+        dst.put_i32(self.throttle_time_ms);
+        dst.put_i16(self.error_code.code());
+        KafkaEncoder::write_compact_string(dst, self.error_message.as_deref());
+        KafkaEncoder::write_compact_string(dst, self.member_id.as_deref());
+        dst.put_i32(self.member_epoch);
+        dst.put_i32(self.heartbeat_interval_ms);
+
+        match &self.assignment {
+            None => dst.put_i8(-1),
+            Some(assign) => {
+                dst.put_i8(1);
+                KafkaEncoder::write_compact_array_len(dst, Some(assign.topic_partitions.len()));
+                for tp in &assign.topic_partitions {
+                    KafkaEncoder::write_uuid(dst, &tp.topic_id);
+                    KafkaEncoder::write_compact_array_len(dst, Some(tp.partitions.len()));
+                    for &p in &tp.partitions {
+                        dst.put_i32(p);
+                    }
+                    KafkaEncoder::write_empty_tagged_fields(dst);
+                }
+                KafkaEncoder::write_empty_tagged_fields(dst);
+            }
+        }
+
+        KafkaEncoder::write_empty_tagged_fields(dst);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5833,15 +6396,19 @@ mod tests {
 
     #[test]
     fn test_metadata_codec() {
+        let tid = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         let req = MetadataRequest {
             topics: Some(vec!["topic-a".into(), "topic-b".into()]),
+            topic_ids: vec![],
             allow_auto_topic_creation: true,
         };
-        let mut buf = BytesMut::new();
-        req.encode(&mut buf, 1);
-        let mut read_buf = buf.freeze();
-        let decoded = MetadataRequest::decode(&mut read_buf, 1).unwrap();
-        assert_eq!(decoded.topics, req.topics);
+        for v in [1, 4, 8, 9, 10, 11, 12] {
+            let mut buf = BytesMut::new();
+            req.encode(&mut buf, v);
+            let mut read_buf = buf.freeze();
+            let decoded = MetadataRequest::decode(&mut read_buf, v).unwrap();
+            assert_eq!(decoded.topics, req.topics, "MetadataRequest v{}", v);
+        }
 
         let resp = MetadataResponse {
             throttle_time_ms: 10,
@@ -5856,6 +6423,7 @@ mod tests {
             topics: vec![TopicMetadata {
                 error_code: KafkaErrorCode::None,
                 name: "topic-a".into(),
+                topic_id: tid,
                 is_internal: false,
                 partitions: vec![PartitionMetadata {
                     error_code: KafkaErrorCode::None,
@@ -5868,7 +6436,7 @@ mod tests {
             }],
         };
 
-        for v in [1, 3, 5] {
+        for v in [1, 3, 5, 8, 9, 10, 11, 12] {
             let mut b = BytesMut::new();
             resp.encode(&mut b, v);
             let mut r = b.freeze();
@@ -5876,6 +6444,9 @@ mod tests {
             assert_eq!(dec.brokers.len(), 1);
             assert_eq!(dec.topics.len(), 1);
             assert_eq!(dec.topics[0].partitions.len(), 1);
+            if v >= 10 {
+                assert_eq!(dec.topics[0].topic_id, tid);
+            }
         }
     }
 
@@ -5937,6 +6508,8 @@ mod tests {
             min_bytes: 1,
             max_bytes: 1048576,
             isolation_level: 0,
+            session_id: 42,
+            session_epoch: 3,
             topics: vec![FetchTopic {
                 topic: "topic-1".into(),
                 partitions: vec![FetchPartition {
@@ -5945,20 +6518,35 @@ mod tests {
                     partition_max_bytes: 65536,
                 }],
             }],
+            forgotten_topics_data: vec![ForgottenTopic {
+                topic: "old-topic".into(),
+                partitions: vec![1, 2],
+            }],
+            rack_id: "rack-a".into(),
         };
 
-        for v in [4, 6] {
+        for v in [4, 6, 7, 9, 10, 11] {
             let mut buf = BytesMut::new();
             req.encode(&mut buf, v);
             let mut read_buf = buf.freeze();
             let decoded = FetchRequest::decode(&mut read_buf, v).unwrap();
             assert_eq!(decoded.topics.len(), 1);
             assert_eq!(decoded.topics[0].partitions[0].fetch_offset, 50);
+            if v >= 7 {
+                assert_eq!(decoded.session_id, 42);
+                assert_eq!(decoded.session_epoch, 3);
+                assert_eq!(decoded.forgotten_topics_data.len(), 1);
+                assert_eq!(decoded.forgotten_topics_data[0].partitions, vec![1, 2]);
+            }
+            if v >= 11 {
+                assert_eq!(decoded.rack_id, "rack-a");
+            }
         }
 
         let resp = FetchResponse {
             throttle_time_ms: 0,
             error_code: KafkaErrorCode::None,
+            session_id: 42,
             responses: vec![FetchTopicResponse {
                 topic: "topic-1".into(),
                 partitions: vec![FetchPartitionResponse {
@@ -5971,14 +6559,74 @@ mod tests {
             }],
         };
 
-        for v in [4, 6] {
+        for v in [4, 5, 6, 7, 10, 11] {
             let mut buf = BytesMut::new();
             resp.encode(&mut buf, v);
             let mut read_buf = buf.freeze();
             let decoded = FetchResponse::decode(&mut read_buf, v).unwrap();
             assert_eq!(decoded.responses.len(), 1);
             assert_eq!(decoded.responses[0].partitions[0].high_watermark, 100);
+            if v >= 7 {
+                assert_eq!(decoded.session_id, 42);
+            }
         }
+    }
+
+    #[test]
+    fn test_consumer_group_heartbeat_codec() {
+        let tid = [0xAA; 16];
+        let req = ConsumerGroupHeartbeatRequest {
+            group_id: "kip848-group".into(),
+            member_id: "member-uuid-1".into(),
+            member_epoch: 2,
+            instance_id: Some("static-1".into()),
+            rack_id: Some("az-1".into()),
+            rebalance_timeout_ms: 30_000,
+            subscribed_topic_names: Some(vec!["orders".into(), "events".into()]),
+            server_assignor: Some("uniform".into()),
+            topic_partitions: Some(vec![ConsumerGroupHeartbeatTopicPartitions {
+                topic_id: tid,
+                partitions: vec![0, 1],
+            }]),
+        };
+
+        let mut buf = BytesMut::new();
+        req.encode(&mut buf, 0);
+        let mut r = buf.freeze();
+        let dec = ConsumerGroupHeartbeatRequest::decode(&mut r, 0).unwrap();
+        assert_eq!(dec, req);
+
+        // Response with assignment
+        let resp = ConsumerGroupHeartbeatResponse {
+            throttle_time_ms: 0,
+            error_code: KafkaErrorCode::None,
+            error_message: None,
+            member_id: Some("member-uuid-1".into()),
+            member_epoch: 3,
+            heartbeat_interval_ms: 1000,
+            assignment: Some(ConsumerGroupHeartbeatAssignment {
+                topic_partitions: vec![ConsumerGroupHeartbeatTopicPartitions {
+                    topic_id: tid,
+                    partitions: vec![0, 1, 2],
+                }],
+            }),
+        };
+        let mut rbuf = BytesMut::new();
+        resp.encode(&mut rbuf, 0);
+        let mut rr = rbuf.freeze();
+        let dec_resp = ConsumerGroupHeartbeatResponse::decode(&mut rr, 0).unwrap();
+        assert_eq!(dec_resp, resp);
+
+        // Response with null assignment
+        let resp_none = ConsumerGroupHeartbeatResponse {
+            assignment: None,
+            ..resp
+        };
+        let mut nbuf = BytesMut::new();
+        resp_none.encode(&mut nbuf, 0);
+        let mut nr = nbuf.freeze();
+        let dec_none = ConsumerGroupHeartbeatResponse::decode(&mut nr, 0).unwrap();
+        assert_eq!(dec_none, resp_none);
     }
 
     #[test]

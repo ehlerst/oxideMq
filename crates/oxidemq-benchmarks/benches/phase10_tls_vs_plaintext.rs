@@ -155,6 +155,7 @@ async fn send_fetch<S: AsyncRead + AsyncWrite + Unpin>(
                 partition_max_bytes: 65536,
             }],
         }],
+        ..Default::default()
     };
 
     let header = RequestHeader::new(ApiKey::Fetch, 0, correlation_id, Some("bench-client"));
