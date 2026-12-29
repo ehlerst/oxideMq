@@ -1063,6 +1063,7 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
         cluster_state: Arc::clone(&cluster_state),
         coordinator: Arc::clone(&coordinator),
         chaos,
+        metrics: Arc::clone(&metrics),
         start_time,
     };
     let mut app = create_admin_router(admin_state);

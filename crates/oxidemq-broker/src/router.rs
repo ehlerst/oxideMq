@@ -883,6 +883,12 @@ impl ClusterState {
         &self.log_cache
     }
 
+    /// Returns a reference to the Tier 2 `BlockCache` backing cold S3 object reads.
+    #[inline]
+    pub fn block_cache(&self) -> &Arc<BlockCache> {
+        &self.block_cache
+    }
+
     /// Returns a snapshot of all currently provisioned partitions.
     pub fn all_partitions(&self) -> Vec<Arc<Partition>> {
         let guard = self.partitions.read();

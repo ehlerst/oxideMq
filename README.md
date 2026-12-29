@@ -11,7 +11,7 @@
 
 ---
 
-## ✨ Key Capabilities (`v0.7.1`)
+## ✨ Key Capabilities (`v0.8.0`)
 
 - **34 Apache Kafka® Wire Protocol APIs**: Zero-copy `Bytes`/`BytesMut` framing for `Produce`, vectored `writev` `Fetch` with async `max_wait_ms`/`min_bytes` long-polling, `Metadata`, `ListOffsets`, full Classic Consumer Groups (`JoinGroup` v0–v5 with KIP-394 & static membership, `SyncGroup` v0–v3, `Heartbeat` v0–v3, `LeaveGroup` v0–v3, `OffsetCommit`, `OffsetFetch`), Transactions, SASL (`PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`), Deny-precedence Kafka ACLs, `CreateTopics`/`DeleteTopics`/`CreatePartitions`, `DeleteRecords` (KIP-107), and `DescribeConfigs`/`AlterConfigs`.
 - **Diskless S3Stream Storage & Stateless Recovery**:
@@ -19,7 +19,7 @@
   - 32-shard Tier 1 `LogCache` (hot tail reads) + 16-shard single-flight Tier 2 `BlockCache` (cold S3 reads with bounded concurrency & non-competing prefetch).
   - Background `StreamCompactor` merging small S3 objects into compacted segments + time/size S3 Log Retention GC (`retention.ms` / `retention.bytes`, per-topic `AlterConfigs` overrides, real `log_start_offset` enforcement).
   - Atomic local + S3-mirrored cluster metadata checkpoints (with dirty-version tracking to avoid idle S3 churn) enabling full stateless recovery even after complete local disk wipe.
-- **Fail-Open OTLP Observability**: Optional zero-dependency OTLP/HTTP JSON log exporter (compatible with Grafana Loki `/otlp/v1/logs` and OTel collectors) and 27-metric OTLP metrics exporter — non-blocking hot path and guaranteed fail-open startup.
+- **Prometheus + OTLP Observability & Live Web Console**: Native `/metrics` and `/_oxidemq/metrics` endpoints (Prometheus/OpenMetrics text + `?format=json`), optional fail-open OTLP/HTTP JSON log exporter (Grafana Loki / OTel collectors) and 31-metric OTLP metrics exporter, plus a zero-dependency embedded dark-mode Web Console (`:8082`) showing live Produce/Fetch throughput, S3 uploads/compactions/retention GC, Tier 1 `LogCache` & Tier 2 `BlockCache` efficiency, per-partition watermarks, and consumer group member & lag tracking.
 - **Single Standalone Binary**: Serves Kafka PLAINTEXT (`:9092`), SSL/TLS (`:9093`), Confluent Schema Registry v1 (`:8081`), and Embedded Admin API + Web Console (`:8082`) with Chaos Fault Injection and deterministic state snapshots.
 
 | Architectural Metric | oxideMq (Pure Rust 1.101.0) | AutoMQ (Java / JVM) | Apache Kafka® 4.4.0 (KRaft) | Advantage |
@@ -166,10 +166,23 @@ oxidemq start \
 | `OXIDEMQ_RETENTION_BYTES` | `-1` (unlimited) | Default per-partition size-based S3 retention (overridable per topic via `AlterConfigs`) |
 | `OXIDEMQ_RETENTION_CHECK_INTERVAL_SECS` | `30` | Background S3 retention reaper interval |
 
-### Optional Fail-Open OTLP Logs & Metrics
+### Observability: Prometheus `/metrics` & Optional Fail-Open OTLP
+
+Built-in metrics are always available with zero extra config on the Admin port (`:8082`):
 
 ```bash
-# Export structured logs to Loki or an OTel Collector and 27 metrics every 10s
+# Scrape Prometheus / OpenMetrics text exposition directly
+curl http://127.0.0.1:8082/metrics
+curl http://127.0.0.1:8082/_oxidemq/metrics
+
+# Or fetch structured JSON telemetry
+curl http://127.0.0.1:8082/_oxidemq/metrics?format=json
+```
+
+Optional push-based OTLP/HTTP JSON log & metrics export:
+
+```bash
+# Export structured logs to Loki or an OTel Collector and 31 metrics every 10s
 OXIDEMQ_OTLP_ENDPOINT="http://loki:3100/otlp" \
 OXIDEMQ_OTLP_METRICS_ENDPOINT="http://otel-collector:4318" \
 OXIDEMQ_OTLP_METRICS_INTERVAL_SECS=10 \
@@ -222,7 +235,7 @@ let kafka_port = container.get_host_port_ipv4(9092.tcp()).await.unwrap();
 
 ## 🖥️ Built-In Services & Security
 
-- **Embedded Web Console (`:8082`)**: Real-time partition watermarks, consumer groups, Chaos Fault Injection (`Produce`, `Fetch`, `Wal`, `S3Storage`), and deterministic state snapshot dump/restore.
+- **Embedded Web Console (`:8082`)**: Zero-dependency dark-mode live dashboard with Produce/Fetch throughput, `Fetch` long-polls, S3 uploads/compactions/retention GC, WAL pruning, Tier 1/Tier 2 cache hit-rate & occupancy bars, searchable partition watermarks, consumer group member & per-partition lag breakdown, Chaos Fault Injection (`Produce`, `Fetch`, `Wal`, `S3Storage`), and deterministic state snapshot dump/restore.
 - **Confluent Schema Registry v1 (`:8081`)**: Avro, Protobuf, and JSON Schema registration, compatibility checks, and optional wire magic-byte validation (`--enable-schema-validation true`).
 - **SASL Authentication**: `PLAIN`, `SCRAM-SHA-256`, and `SCRAM-SHA-512` over PLAINTEXT or TLS (`--enable-sasl --require-sasl --sasl-users "alice=secret"`).
 - **Kafka ACLs (RBAC)**: `DescribeAcls`, `CreateAcls`, `DeleteAcls` with Deny precedence, literal & prefixed resource patterns, and super-user bypass (`--enable-acls --super-users "User:admin"`).
