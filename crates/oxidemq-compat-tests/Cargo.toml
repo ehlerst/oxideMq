@@ -6,22 +6,18 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 
-[dependencies]
+[dev-dependencies]
 oxidemq-core = { workspace = true }
 oxidemq-wal = { workspace = true }
 oxidemq-s3stream = { workspace = true }
 oxidemq-protocol = { workspace = true }
 oxidemq-broker = { workspace = true }
+oxidemq-server = { workspace = true }
 tokio = { workspace = true }
 bytes = { workspace = true }
 axum = { workspace = true }
 serde_json = { workspace = true }
 ring = { workspace = true }
 base64 = { workspace = true }
-
-
-
-[dev-dependencies]
-oxidemq-server = { workspace = true }
 tempfile = { workspace = true }
 testcontainers = "0.28"
