@@ -7,7 +7,7 @@ use oxidemq_protocol::{
 };
 use parking_lot::RwLock;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -284,6 +284,7 @@ fn error_join_response(error_code: KafkaErrorCode, member_id: String) -> JoinGro
 pub struct GroupCoordinator {
     groups: Arc<RwLock<HashMap<String, ConsumerGroup>>>,
     next_member_counter: AtomicI32,
+    version: AtomicU64,
 }
 
 impl GroupCoordinator {
@@ -291,7 +292,20 @@ impl GroupCoordinator {
         Self {
             groups: Arc::new(RwLock::new(HashMap::new())),
             next_member_counter: AtomicI32::new(1),
+            version: AtomicU64::new(0),
         }
+    }
+
+    /// Monotonic version counter bumped whenever persistent consumer group state
+    /// (membership/generation transitions, committed offsets, or group deletions) changes.
+    /// Steady-state heartbeats do not bump this counter so idle metadata checkpoints can skip.
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn bump_version(&self) {
+        self.version.fetch_add(1, Ordering::Relaxed);
     }
 
     fn generate_member_id(&self, client_id: &str) -> String {
@@ -319,6 +333,7 @@ impl GroupCoordinator {
                 let mut groups = self.groups.write();
                 if let Some(group) = groups.get_mut(&req.group_id) {
                     group.complete_rebalance();
+                    self.bump_version();
                     group.build_join_response(&member_id)
                 } else {
                     error_join_response(KafkaErrorCode::InvalidGroupId, member_id)
@@ -360,6 +375,7 @@ impl GroupCoordinator {
                     let joined = group.awaiting_join.clone();
                     group.members.retain(|id, _| joined.contains(id));
                     group.complete_rebalance();
+                    self.bump_version();
                 }
                 if !group.members.contains_key(&member_id) {
                     return error_join_response(KafkaErrorCode::UnknownMemberId, member_id);
@@ -391,6 +407,7 @@ impl GroupCoordinator {
                     .all(|id| group.awaiting_join.contains(id))
                 {
                     group.complete_rebalance();
+                    self.bump_version();
                     return group.build_join_response(&member_id);
                 }
                 join_rx = group.join_tx.subscribe();
@@ -405,6 +422,7 @@ impl GroupCoordinator {
                     let joined = group.awaiting_join.clone();
                     group.members.retain(|id, _| joined.contains(id));
                     group.complete_rebalance();
+                    self.bump_version();
                 }
                 return group.build_join_response(&member_id);
             }
@@ -542,6 +560,7 @@ impl GroupCoordinator {
         if complete_immediately || was_empty || group.members.len() == 1 {
             group.rebalance_round += 1;
             group.complete_rebalance();
+            self.bump_version();
             return JoinOutcome::Immediate(group.build_join_response(&actual_member_id));
         }
 
@@ -552,6 +571,7 @@ impl GroupCoordinator {
             group.awaiting_join.clear();
             // Wake any followers currently waiting in SyncGroup for the previous generation.
             group.sync_tx.send_modify(|v| *v = v.wrapping_add(1));
+            self.bump_version();
         }
 
         group.awaiting_join.insert(actual_member_id.clone());
@@ -562,6 +582,7 @@ impl GroupCoordinator {
             .all(|id| group.awaiting_join.contains(id))
         {
             group.complete_rebalance();
+            self.bump_version();
             return JoinOutcome::Immediate(group.build_join_response(&actual_member_id));
         }
 
@@ -678,6 +699,7 @@ impl GroupCoordinator {
             }
             group.state = GroupState::Stable;
             group.sync_tx.send_modify(|v| *v = v.wrapping_add(1));
+            self.bump_version();
         } else if group.state == GroupState::CompletingRebalance && !immediate_if_waiting {
             let rx = group.sync_tx.subscribe();
             return SyncOutcome::Wait { rx };
@@ -738,6 +760,7 @@ impl GroupCoordinator {
 
         group.generation_id += 1;
         group.state = GroupState::CompletingRebalance;
+        self.bump_version();
 
         let leader_id = group.leader_id.clone().unwrap_or_default();
         let gen_id = group.generation_id;
@@ -771,6 +794,7 @@ impl GroupCoordinator {
             }
             group.state = GroupState::Stable;
             group.sync_tx.send_modify(|v| *v = v.wrapping_add(1));
+            self.bump_version();
         }
 
         let member_assign = group
@@ -820,7 +844,9 @@ impl GroupCoordinator {
         let Some(group) = groups.get_mut(group_id) else {
             return KafkaErrorCode::InvalidGroupId;
         };
-        Self::remove_member_locked(group, member_id);
+        if Self::remove_member_locked(group, member_id) {
+            self.bump_version();
+        }
         KafkaErrorCode::None
     }
 
@@ -858,7 +884,9 @@ impl GroupCoordinator {
             };
 
             let err = if let Some(id) = target_id {
-                Self::remove_member_locked(group, &id);
+                if Self::remove_member_locked(group, &id) {
+                    self.bump_version();
+                }
                 KafkaErrorCode::None
             } else {
                 KafkaErrorCode::UnknownMemberId
@@ -874,7 +902,7 @@ impl GroupCoordinator {
         (KafkaErrorCode::None, responses)
     }
 
-    fn remove_member_locked(group: &mut ConsumerGroup, member_id: &str) {
+    fn remove_member_locked(group: &mut ConsumerGroup, member_id: &str) -> bool {
         let existed = group.members.remove(member_id).is_some();
         group.awaiting_join.remove(member_id);
 
@@ -885,7 +913,7 @@ impl GroupCoordinator {
             group.awaiting_join.clear();
             group.join_tx.send_modify(|v| *v = v.wrapping_add(1));
             group.sync_tx.send_modify(|v| *v = v.wrapping_add(1));
-            return;
+            return existed;
         }
 
         if group.leader_id.as_deref() == Some(member_id) {
@@ -909,15 +937,20 @@ impl GroupCoordinator {
                 group.sync_tx.send_modify(|v| *v = v.wrapping_add(1));
             }
         }
+        existed
     }
 
     /// Commits consumer offset for a topic partition.
     pub fn commit_offset(&self, group_id: &str, tp: TopicPartition, offset: i64) {
         let mut groups = self.groups.write();
+        let existed = groups.contains_key(group_id);
         let group = groups
             .entry(group_id.to_string())
             .or_insert_with(|| ConsumerGroup::new(group_id));
-        group.offsets.insert(tp, offset);
+        let changed = group.offsets.insert(tp, offset) != Some(offset);
+        if !existed || changed {
+            self.bump_version();
+        }
     }
 
     /// Retrieves committed consumer offset for a topic partition.
@@ -948,7 +981,11 @@ impl GroupCoordinator {
     }
 
     pub fn reset(&self) {
-        self.groups.write().clear();
+        let mut groups = self.groups.write();
+        if !groups.is_empty() {
+            groups.clear();
+            self.bump_version();
+        }
     }
 
     pub fn group_count(&self) -> usize {
@@ -1050,6 +1087,7 @@ impl GroupCoordinator {
                         results.push((gid.clone(), KafkaErrorCode::NonEmptyGroup));
                     } else {
                         groups.remove(gid);
+                        self.bump_version();
                         results.push((gid.clone(), KafkaErrorCode::None));
                     }
                 }
@@ -1347,5 +1385,48 @@ mod tests {
             coord.handle_heartbeat("rebal-group", 2, &id_b),
             KafkaErrorCode::None
         );
+    }
+
+    #[test]
+    fn test_coordinator_version_tracking() {
+        let coord = GroupCoordinator::new();
+        assert_eq!(coord.version(), 0);
+
+        let (err, gen, member_id, _) = coord.handle_join_group("ver-group", "", "cli", "consumer");
+        assert_eq!(err, KafkaErrorCode::None);
+        let v_after_join = coord.version();
+        assert!(v_after_join > 0);
+
+        // Heartbeats must not bump persistent version (prevents idle S3 checkpoint churn)
+        assert_eq!(
+            coord.handle_heartbeat("ver-group", gen, &member_id),
+            KafkaErrorCode::None
+        );
+        assert_eq!(coord.version(), v_after_join);
+
+        // Committing a new offset bumps version; repeating the same offset does not
+        let tp = TopicPartition::new("orders", 0);
+        coord.commit_offset("ver-group", tp.clone(), 42);
+        let v_after_commit = coord.version();
+        assert_eq!(v_after_commit, v_after_join + 1);
+
+        coord.commit_offset("ver-group", tp.clone(), 42);
+        assert_eq!(coord.version(), v_after_commit);
+
+        coord.commit_offset("ver-group", tp, 43);
+        let v_after_advance = coord.version();
+        assert_eq!(v_after_advance, v_after_commit + 1);
+
+        // Leaving and deleting the group bumps version
+        assert_eq!(
+            coord.handle_leave_group("ver-group", &member_id),
+            KafkaErrorCode::None
+        );
+        let v_after_leave = coord.version();
+        assert_eq!(v_after_leave, v_after_advance + 1);
+
+        let del = coord.delete_groups(&["ver-group".to_string()]);
+        assert_eq!(del[0].1, KafkaErrorCode::None);
+        assert_eq!(coord.version(), v_after_leave + 1);
     }
 }

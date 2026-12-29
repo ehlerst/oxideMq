@@ -844,7 +844,7 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
         });
     }
 
-    // Periodic metadata checkpointing (only writes when topology changes or groups exist)
+    // Periodic metadata checkpointing (only writes when topology or consumer group state changes)
     if metadata_path.is_some() || s3_uploader_enabled {
         let ckpt_cluster = Arc::clone(&cluster_state);
         let ckpt_coord = Arc::clone(&coordinator);
@@ -857,15 +857,19 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(5));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut last_version = ckpt_cluster.metadata_version();
+            let mut last_cluster_version = ckpt_cluster.metadata_version();
+            let mut last_coord_version = ckpt_coord.version();
             loop {
                 ticker.tick().await;
-                let cur_version = ckpt_cluster.metadata_version();
-                let has_groups = !ckpt_coord.dump_group_snapshots().is_empty();
-                if cur_version == last_version && !has_groups {
+                let cur_cluster_version = ckpt_cluster.metadata_version();
+                let cur_coord_version = ckpt_coord.version();
+                if cur_cluster_version == last_cluster_version
+                    && cur_coord_version == last_coord_version
+                {
                     continue;
                 }
-                last_version = cur_version;
+                last_cluster_version = cur_cluster_version;
+                last_coord_version = cur_coord_version;
                 let snap = ClusterStateSnapshot::capture(&ckpt_cluster, &ckpt_coord);
                 let path = ckpt_path.clone();
                 let s3 = ckpt_s3.clone();
