@@ -5,6 +5,7 @@
 
 pub mod acl;
 pub mod chaos;
+pub mod cluster_coord;
 pub mod coordinator;
 pub mod fetch_session;
 pub mod handler;
@@ -19,6 +20,11 @@ pub mod transaction;
 pub use acl::{AclAuthorizer, AclBinding};
 
 pub use chaos::{ChaosEngine, ChaosRule, FaultTarget};
+pub use cluster_coord::{
+    BrokerRegistration, ClusterCoordConfig, ClusterCoordStatus, PartitionAssignment,
+    S3ClusterCoordinator, SharedClusterTopology, SharedGroupOffsets, CLUSTER_TOPOLOGY_S3_KEY,
+    GROUP_OFFSETS_S3_PREFIX,
+};
 pub use coordinator::{ConsumerGroup, GroupCoordinator, GroupMember, GroupState};
 pub use fetch_session::{FetchPartitionOutcome, FetchSessionCache, PreparedFetchSession};
 pub use handler::BrokerEngine;

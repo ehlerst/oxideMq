@@ -241,7 +241,7 @@
             <span class="logo-dot"></span>
             <div class="logo-text">oxide<span>Mq</span></div>
             <span class="badge badge-green" id="status-badge">ONLINE</span>
-            <span class="badge badge-cyan" id="version-badge">v0.8.0</span>
+            <span class="badge badge-cyan" id="version-badge">v1.0.0</span>
             <span class="badge badge-slate" id="rss-badge">RSS: --</span>
             <span class="badge badge-slate" id="uptime-badge">Uptime: --</span>
         </div>
@@ -280,6 +280,31 @@
     </div>
 
     <div class="main-grid">
+        <!-- Multi-Broker Cluster Topology Card (auto-shown in S3-CAS cluster mode) -->
+        <div class="card card-full" id="cluster-card" style="display: none;">
+            <div class="card-header">
+                <div class="card-title">S3-CAS Cluster Nodes <span class="badge badge-cyan" id="cluster-epoch-badge">epoch 0</span></div>
+                <div style="display: flex; gap: 8px; align-items: center;">
+                    <span class="badge badge-green" id="cluster-lease-badge">Lease Valid</span>
+                    <span class="badge badge-slate" id="cluster-owned-badge">0 / 0 owned</span>
+                </div>
+            </div>
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Node ID</th>
+                            <th>Role</th>
+                            <th>Advertised Endpoint</th>
+                            <th>Rack</th>
+                            <th>Status</th>
+                        </tr>
+                    </thead>
+                    <tbody id="cluster-tbody"></tbody>
+                </table>
+            </div>
+        </div>
+
         <!-- S3Stream Storage & Lifecycle Card -->
         <div class="card">
             <div class="card-header">
@@ -654,6 +679,34 @@
                 // Dual-tier caches
                 updateCacheBar('log-cache', m.log_cache);
                 updateCacheBar('block-cache', m.block_cache);
+
+                // Multi-broker cluster card (shown when OXIDEMQ_CLUSTER_MODE=true)
+                const clusterCard = document.getElementById('cluster-card');
+                if (data.cluster && data.cluster.enabled) {
+                    clusterCard.style.display = 'block';
+                    document.getElementById('cluster-epoch-badge').innerText = `epoch ${data.cluster.topology_epoch}`;
+                    const leaseBadge = document.getElementById('cluster-lease-badge');
+                    leaseBadge.className = data.cluster.lease_valid ? 'badge badge-green' : 'badge badge-red';
+                    leaseBadge.innerText = data.cluster.lease_valid ? 'Lease Valid' : 'LEASE FENCED';
+                    document.getElementById('cluster-owned-badge').innerText =
+                        `${data.cluster.owned_partitions} / ${data.cluster.total_partitions} owned locally`;
+                    const cTbody = document.getElementById('cluster-tbody');
+                    cTbody.innerHTML = (data.cluster.alive_brokers || []).map(b => {
+                        const isCtrl = b.node_id === data.cluster.controller_id;
+                        const isSelf = b.node_id === data.node_id;
+                        return `
+                            <tr>
+                                <td><strong>#${b.node_id}</strong> ${isSelf ? '<span class="badge badge-cyan">local</span>' : ''}</td>
+                                <td>${isCtrl ? '<span class="badge badge-purple">Controller</span>' : '<span class="badge badge-slate">Broker</span>'}</td>
+                                <td>${escapeHtml(b.host)}:${b.port}</td>
+                                <td>${escapeHtml(b.rack || '-')}</td>
+                                <td><span class="badge badge-green">ALIVE</span></td>
+                            </tr>
+                        `;
+                    }).join('');
+                } else {
+                    clusterCard.style.display = 'none';
+                }
 
                 // Tables
                 cachedPartitions = data.partitions || [];

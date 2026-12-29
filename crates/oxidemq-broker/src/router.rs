@@ -1,3 +1,4 @@
+use crate::cluster_coord::{BrokerRegistration, PartitionAssignment, SharedClusterTopology};
 use crate::partition::Partition;
 use oxidemq_core::types::TopicPartition;
 use oxidemq_protocol::messages::{
@@ -10,14 +11,15 @@ use oxidemq_s3stream::client::ObjectStorage;
 use oxidemq_s3stream::log_cache::LogCache;
 use oxidemq_s3stream::stream::S3Stream;
 use oxidemq_wal::WalEngine;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::Arc;
+use tracing::{info, warn};
 
 /// Configuration and metadata registration for an explicitly created topic.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TopicRegistration {
     pub name: String,
     pub num_partitions: i32,
@@ -108,11 +110,23 @@ impl TopicPartitions {
     }
 }
 
+/// Immutable, atomically-swapped multi-broker topology snapshot guaranteeing
+/// zero torn reads across brokers/controller/topics/partition ownership and
+/// zero-allocation `(&str, i32)` leadership checks on the hot path.
+#[derive(Default)]
+struct TopologyView {
+    controller_id: i32,
+    brokers: Vec<BrokerRegistration>,
+    partitions_by_topic: HashMap<String, HashMap<i32, PartitionAssignment>>,
+    topics: HashMap<String, TopicRegistration>,
+}
+
 /// Central broker cluster state tracking all active topics, partitions, and S3 streams.
 pub struct ClusterState {
     node_id: i32,
     host: RwLock<String>,
     port: AtomicI32,
+    rack: RwLock<Option<String>>,
     cluster_id: String,
     partitions: RwLock<HashMap<String, TopicPartitions>>,
     topics: Arc<RwLock<HashMap<String, TopicRegistration>>>,
@@ -122,6 +136,20 @@ pub struct ClusterState {
     block_cache: Arc<BlockCache>,
     next_stream_id: AtomicU64,
     metadata_version: AtomicU64,
+    /// Multi-broker cluster mode flag (fast-path Relaxed check = ~0.3 ns when false).
+    multi_broker: AtomicBool,
+    controller_id: AtomicI32,
+    /// Atomically-swapped authoritative multi-broker topology snapshot.
+    topology_view: RwLock<Arc<TopologyView>>,
+    /// Serializes `apply_shared_topology` calls so concurrent heartbeats & RPCs never
+    /// interleave or regress `topology_view` to a stale epoch (NEW-C3).
+    apply_lock: Mutex<()>,
+    /// Highest `SharedClusterTopology.epoch` applied locally.
+    applied_topology_epoch: AtomicU64,
+    /// True if any newly owned partition failed S3 recovery and must be retried.
+    has_failed_recoveries: AtomicBool,
+    /// Tracks `(leader_epoch, stream_id)` currently recovered and ready for locally owned partitions.
+    owned_epochs: RwLock<HashMap<(String, i32), (i32, u64)>>,
 }
 
 impl ClusterState {
@@ -140,6 +168,7 @@ impl ClusterState {
             node_id,
             host: RwLock::new(host.into()),
             port: AtomicI32::new(port),
+            rack: RwLock::new(None),
             cluster_id: cluster_id.into(),
             partitions: RwLock::new(HashMap::new()),
             topics: Arc::new(RwLock::new(HashMap::new())),
@@ -149,7 +178,380 @@ impl ClusterState {
             block_cache,
             next_stream_id: AtomicU64::new(100),
             metadata_version: AtomicU64::new(0),
+            multi_broker: AtomicBool::new(false),
+            controller_id: AtomicI32::new(node_id),
+            topology_view: RwLock::new(Arc::new(TopologyView {
+                controller_id: node_id,
+                ..TopologyView::default()
+            })),
+            apply_lock: Mutex::new(()),
+            applied_topology_epoch: AtomicU64::new(0),
+            has_failed_recoveries: AtomicBool::new(false),
+            owned_epochs: RwLock::new(HashMap::new()),
         }
+    }
+
+    pub fn set_rack(&self, rack: Option<String>) {
+        *self.rack.write() = rack;
+    }
+
+    #[inline]
+    pub fn is_multi_broker(&self) -> bool {
+        self.multi_broker.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn controller_id(&self) -> i32 {
+        self.controller_id.load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` if this broker is currently the leader for `(topic, partition)`.
+    /// In single-node mode (`!multi_broker`), this is a single relaxed atomic load.
+    /// In multi-broker mode, performs a zero-allocation `(&str, i32)` lookup.
+    #[inline]
+    #[optimize(speed)]
+    pub fn is_partition_leader(&self, topic: &str, partition: i32) -> bool {
+        if !self.multi_broker.load(Ordering::Relaxed) {
+            return true;
+        }
+        let view = self.topology_view.read();
+        view.partitions_by_topic
+            .get(topic)
+            .and_then(|parts| parts.get(&partition))
+            .is_some_and(|pa| pa.leader_node_id == self.node_id)
+    }
+
+    /// Returns the authoritative `leader_epoch` for `(topic, partition)` (0 in single-node mode).
+    #[inline]
+    pub fn partition_leader_epoch(&self, topic: &str, partition: i32) -> i32 {
+        if !self.multi_broker.load(Ordering::Relaxed) {
+            return 0;
+        }
+        let view = self.topology_view.read();
+        view.partitions_by_topic
+            .get(topic)
+            .and_then(|parts| parts.get(&partition))
+            .map(|pa| pa.leader_epoch)
+            .unwrap_or(0)
+    }
+
+    /// Returns the authoritative `(node_id, host, port)` broker coordinating `key`
+    /// (`group_id` or `transactional_id`).
+    pub fn coordinator_broker_for_key(&self, key: &str) -> (i32, String, i32) {
+        if !self.multi_broker.load(Ordering::Relaxed) {
+            return (self.node_id, self.host(), self.port());
+        }
+        let view = self.topology_view.read();
+        if view.brokers.is_empty() {
+            return (self.node_id, self.host(), self.port());
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in key.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let chosen = &view.brokers[(h as usize) % view.brokers.len()];
+        (chosen.node_id, chosen.host.clone(), chosen.port)
+    }
+
+    /// Applies an authoritative `SharedClusterTopology` snapshot from S3 CAS atomically:
+    /// 0. Serialized under `apply_lock` with monotonic `applied_topology_epoch` guard (never
+    ///    regresses `TopologyView` to an older epoch under concurrent heartbeats/RPCs — NEW-C3).
+    /// 1. Demotes lost partitions FIRST (revokes local leadership, wakes long-pollers, evicts
+    ///    handles, and trims `LogCache` + `Wal`) to close any demotion TOCTOU window.
+    /// 2. Recovers EVERY newly acquired partition from shared S3 at its `leader_epoch` BEFORE
+    ///    publishing local leadership — skipping S3 `ListObjectsV2` ONLY for `stream_id`s
+    ///    explicitly listed in `brand_new_stream_ids` (allocated empty inside this CAS — NEW-C2).
+    /// 3. Atomically swaps `TopologyView` and bumps `metadata_version` only on actual changes.
+    ///
+    /// Returns `true` if the set of alive broker `node_id`s changed.
+    pub fn apply_shared_topology(
+        &self,
+        topo: &SharedClusterTopology,
+        brand_new_stream_ids: Option<&HashSet<u64>>,
+    ) -> bool {
+        let _apply_guard = self.apply_lock.lock();
+        let prev_epoch = self.applied_topology_epoch.load(Ordering::Acquire);
+        if topo.epoch < prev_epoch {
+            return false;
+        }
+        if topo.epoch == prev_epoch
+            && prev_epoch > 0
+            && !self.has_failed_recoveries.load(Ordering::Acquire)
+        {
+            return false;
+        }
+
+        self.multi_broker.store(true, Ordering::Release);
+        self.set_next_stream_id_at_least(topo.next_stream_id);
+        self.controller_id
+            .store(topo.controller_id, Ordering::Relaxed);
+
+        let new_brokers: Vec<BrokerRegistration> = topo.brokers.values().cloned().collect();
+        let mut new_parts_by_topic: HashMap<String, HashMap<i32, PartitionAssignment>> =
+            HashMap::new();
+        for pa in topo.partitions.values() {
+            new_parts_by_topic
+                .entry(pa.topic.clone())
+                .or_default()
+                .insert(pa.partition, pa.clone());
+        }
+        let new_topics: HashMap<String, TopicRegistration> = topo
+            .topics
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+
+        // Compare against previous TopologyView to detect broker membership & topology changes.
+        let (brokers_changed, topology_changed) = {
+            let old_view = self.topology_view.read();
+            let old_ids: Vec<i32> = old_view.brokers.iter().map(|b| b.node_id).collect();
+            let new_ids: Vec<i32> = new_brokers.iter().map(|b| b.node_id).collect();
+            let b_changed = old_ids != new_ids;
+            let t_changed = old_view.controller_id != topo.controller_id
+                || old_view.topics != new_topics
+                || old_view.partitions_by_topic != new_parts_by_topic;
+            (b_changed, t_changed)
+        };
+
+        // Determine newly acquired and lost partitions relative to `owned_epochs`.
+        let mut newly_owned: Vec<PartitionAssignment> = Vec::new();
+        let mut lost_keys: Vec<(String, i32, u64)> = Vec::new();
+        {
+            let owned = self.owned_epochs.read();
+            for pa in topo.partitions.values() {
+                if pa.leader_node_id == self.node_id {
+                    let key = (pa.topic.clone(), pa.partition);
+                    if owned.get(&key).copied() != Some((pa.leader_epoch, pa.stream_id)) {
+                        newly_owned.push(pa.clone());
+                    }
+                }
+            }
+            for (key, &(_ep, sid)) in owned.iter() {
+                let still_mine = new_parts_by_topic
+                    .get(&key.0)
+                    .and_then(|m| m.get(&key.1))
+                    .is_some_and(|pa| pa.leader_node_id == self.node_id);
+                if !still_mine {
+                    lost_keys.push((key.0.clone(), key.1, sid));
+                }
+            }
+        }
+
+        // Step 1: Demote lost partitions BEFORE evicting handles or recovering new ones.
+        if !lost_keys.is_empty() {
+            {
+                let old_view = Arc::clone(&*self.topology_view.read());
+                let mut demoted_parts = old_view.partitions_by_topic.clone();
+                for (topic, pidx, _) in &lost_keys {
+                    if let Some(tmap) = demoted_parts.get_mut(topic) {
+                        if let Some(new_pa) = new_parts_by_topic
+                            .get(topic)
+                            .and_then(|m| m.get(pidx))
+                            .cloned()
+                        {
+                            tmap.insert(*pidx, new_pa);
+                        } else {
+                            tmap.remove(pidx);
+                        }
+                        if tmap.is_empty() {
+                            demoted_parts.remove(topic);
+                        }
+                    }
+                }
+                *self.topology_view.write() = Arc::new(TopologyView {
+                    controller_id: old_view.controller_id,
+                    brokers: old_view.brokers.clone(),
+                    partitions_by_topic: demoted_parts,
+                    topics: old_view.topics.clone(),
+                });
+            }
+
+            // Evict demoted handles, wake any Fetch long-pollers, and trim LogCache + WAL.
+            let mut evicted_parts: Vec<(Arc<Partition>, u64)> = Vec::with_capacity(lost_keys.len());
+            {
+                let mut parts = self.partitions.write();
+                let mut owned = self.owned_epochs.write();
+                for (topic, pidx, sid) in &lost_keys {
+                    owned.remove(&(topic.clone(), *pidx));
+                    if let Some(tp) = parts.get_mut(topic) {
+                        let mut removed = None;
+                        if let Ok(idx) = usize::try_from(*pidx) {
+                            if idx < tp.dense.len() {
+                                if let Some(p) = tp.dense[idx].take() {
+                                    tp.count = tp.count.saturating_sub(1);
+                                    removed = Some(p);
+                                }
+                            }
+                        }
+                        if let Some(p) = tp.sparse.remove(pidx) {
+                            tp.count = tp.count.saturating_sub(1);
+                            removed = Some(p);
+                        }
+                        if tp.is_empty() {
+                            parts.remove(topic);
+                        }
+                        if let Some(p) = removed {
+                            evicted_parts.push((p, *sid));
+                        }
+                    }
+                }
+            }
+            for (part, sid) in evicted_parts {
+                part.stream.wake_waiters();
+                self.log_cache.trim(sid, i64::MAX);
+                let _ = self.wal.trim(sid, i64::MAX);
+            }
+        }
+
+        // Step 2: Provision & recover newly acquired leader partitions from S3 BEFORE
+        // publishing leadership in `topology_view` (eliminates offset-0 overwrite TOCTOU!).
+        let mut failed_recoveries: std::collections::HashSet<(String, i32)> =
+            std::collections::HashSet::new();
+        for pa in &newly_owned {
+            // Drop any stale handle from an earlier epoch and wake its waiters.
+            let stale = {
+                let mut parts = self.partitions.write();
+                let mut removed = None;
+                if let Some(tp) = parts.get_mut(&pa.topic) {
+                    if let Ok(idx) = usize::try_from(pa.partition) {
+                        if idx < tp.dense.len() {
+                            if let Some(p) = tp.dense[idx].take() {
+                                tp.count = tp.count.saturating_sub(1);
+                                removed = Some(p);
+                            }
+                        }
+                    }
+                    if let Some(p) = tp.sparse.remove(&pa.partition) {
+                        tp.count = tp.count.saturating_sub(1);
+                        removed = Some(p);
+                    }
+                }
+                removed
+            };
+            if let Some(old_part) = stale {
+                old_part.stream.wake_waiters();
+                self.log_cache.trim(old_part.stream.stream_id(), i64::MAX);
+            }
+
+            let stream = Arc::new(S3Stream::new(
+                pa.stream_id,
+                pa.log_start_offset,
+                Arc::clone(&self.wal),
+                Arc::clone(&self.storage),
+                Arc::clone(&self.log_cache),
+                Arc::clone(&self.block_cache),
+            ));
+            stream.set_leader_epoch(pa.leader_epoch);
+            let tp = TopicPartition::new(&pa.topic, pa.partition);
+            let part = Arc::new(Partition::new(tp, stream));
+
+            let is_brand_new = brand_new_stream_ids.is_some_and(|set| set.contains(&pa.stream_id));
+            let recovery_ok = if !is_brand_new {
+                match part.stream.recover_from_s3() {
+                    Ok(obj_count) => {
+                        info!(
+                            "Node {} acquired leadership of {}:{} (stream={}, epoch={}, recovered_s3_objects={}, hwm={}, lso={})",
+                            self.node_id,
+                            pa.topic,
+                            pa.partition,
+                            pa.stream_id,
+                            pa.leader_epoch,
+                            obj_count,
+                            part.high_watermark(),
+                            part.log_start_offset()
+                        );
+                        true
+                    }
+                    Err(e) => {
+                        warn!(
+                            "Node {} failed S3 recovery on leadership takeover of {}:{} (stream={}, epoch={}); will retry on next heartbeat: {}",
+                            self.node_id, pa.topic, pa.partition, pa.stream_id, pa.leader_epoch, e
+                        );
+                        false
+                    }
+                }
+            } else {
+                true
+            };
+
+            if recovery_ok {
+                let mut parts = self.partitions.write();
+                if let Some(topic_parts) = parts.get_mut(&pa.topic) {
+                    topic_parts.insert(pa.partition, Arc::clone(&part));
+                } else {
+                    let mut topic_parts = TopicPartitions::default();
+                    topic_parts.insert(pa.partition, Arc::clone(&part));
+                    parts.insert(pa.topic.clone(), topic_parts);
+                }
+                self.owned_epochs.write().insert(
+                    (pa.topic.clone(), pa.partition),
+                    (pa.leader_epoch, pa.stream_id),
+                );
+            } else {
+                // Do not publish local leadership for an unrecovered partition!
+                failed_recoveries.insert((pa.topic.clone(), pa.partition));
+            }
+        }
+
+        // If any newly acquired partition failed S3 recovery, mark its leader_node_id = -1
+        // locally so `is_partition_leader` refuses writes/reads until the next heartbeat recovers it.
+        if !failed_recoveries.is_empty() {
+            for (t, p) in &failed_recoveries {
+                if let Some(tmap) = new_parts_by_topic.get_mut(t) {
+                    if let Some(pa) = tmap.get_mut(p) {
+                        pa.leader_node_id = -1;
+                    }
+                }
+            }
+        }
+
+        // Step 3: Atomically publish the new TopologyView and sync topic registrations.
+        {
+            let mut topics = self.topics.write();
+            *topics = new_topics.clone();
+        }
+        *self.topology_view.write() = Arc::new(TopologyView {
+            controller_id: topo.controller_id,
+            brokers: new_brokers,
+            partitions_by_topic: new_parts_by_topic,
+            topics: new_topics,
+        });
+
+        self.has_failed_recoveries
+            .store(!failed_recoveries.is_empty(), Ordering::Release);
+        self.applied_topology_epoch
+            .fetch_max(topo.epoch, Ordering::AcqRel);
+
+        // Step 4: Only bump metadata_version when topology actually changed.
+        if brokers_changed || topology_changed || !lost_keys.is_empty() || !newly_owned.is_empty() {
+            self.bump_metadata_version();
+        }
+
+        brokers_changed
+    }
+
+    /// Returns partitions currently owned by this broker (identical to `all_partitions()` in single-node mode).
+    pub fn owned_partitions(&self) -> Vec<Arc<Partition>> {
+        if !self.multi_broker.load(Ordering::Relaxed) {
+            return self.all_partitions();
+        }
+        let view = Arc::clone(&*self.topology_view.read());
+        let guard = self.partitions.read();
+        let mut out = Vec::new();
+        for (topic, tp) in guard.iter() {
+            if let Some(tmap) = view.partitions_by_topic.get(topic) {
+                for (pidx, p) in tp.iter_partitions() {
+                    if tmap
+                        .get(&pidx)
+                        .is_some_and(|pa| pa.leader_node_id == self.node_id)
+                    {
+                        out.push(Arc::clone(p));
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Monotonic counter incremented whenever cluster topology (topics/partitions) changes.
@@ -423,6 +825,10 @@ impl ClusterState {
 
     /// Checks if a topic currently exists in the cluster state.
     pub fn has_topic(&self, name: &str) -> bool {
+        if self.multi_broker.load(Ordering::Relaxed) {
+            let view = self.topology_view.read();
+            return view.topics.contains_key(name) || view.partitions_by_topic.contains_key(name);
+        }
         self.topics.read().contains_key(name)
             || self
                 .partitions
@@ -477,6 +883,16 @@ impl ClusterState {
     /// Returns a list of all active topic names.
     pub fn list_topics(&self) -> Vec<String> {
         let mut set = std::collections::BTreeSet::new();
+        if self.multi_broker.load(Ordering::Relaxed) {
+            let view = self.topology_view.read();
+            for k in view.topics.keys() {
+                set.insert(k.clone());
+            }
+            for k in view.partitions_by_topic.keys() {
+                set.insert(k.clone());
+            }
+            return set.into_iter().collect();
+        }
         for k in self.topics.read().keys() {
             set.insert(k.clone());
         }
@@ -555,7 +971,8 @@ impl ClusterState {
         Ok(())
     }
 
-    /// Advances the partition's log_start_offset up to `before_offset`, purging older records.
+    /// Advances the partition's log_start_offset up to `before_offset`, purging older records
+    /// durably (including persisting `log_start_offset` to the S3 stream manifest when epoch-fenced).
     /// If `before_offset` is -1, truncates all records up to the high watermark.
     pub fn delete_records(
         &self,
@@ -579,8 +996,17 @@ impl ClusterState {
         if target_offset <= current_start {
             Ok(current_start)
         } else {
-            let new_lw = partition.advance_log_start_offset(target_offset);
-            Ok(new_lw)
+            partition
+                .stream
+                .truncate_durable(target_offset)
+                .map_err(|e| {
+                    let msg = e.to_string();
+                    if msg.contains("fenced") {
+                        KafkaErrorCode::NotLeaderOrFollower
+                    } else {
+                        KafkaErrorCode::UnknownServer
+                    }
+                })
         }
     }
 
@@ -866,6 +1292,16 @@ impl ClusterState {
 
     /// Returns the number of currently active topics without allocating a topic list.
     pub fn topic_count(&self) -> usize {
+        if self.multi_broker.load(Ordering::Relaxed) {
+            let view = self.topology_view.read();
+            let mut count = view.topics.len();
+            for name in view.partitions_by_topic.keys() {
+                if !view.topics.contains_key(name) {
+                    count += 1;
+                }
+            }
+            return count;
+        }
         let topics = self.topics.read();
         let partitions = self.partitions.read();
         let mut count = topics.len();
@@ -977,6 +1413,20 @@ impl ClusterState {
         if *topic_id == [0u8; 16] {
             return None;
         }
+        if self.multi_broker.load(Ordering::Relaxed) {
+            let view = self.topology_view.read();
+            for name in view.topics.keys() {
+                if self.topic_id_for_name(name) == *topic_id {
+                    return Some(name.clone());
+                }
+            }
+            for name in view.partitions_by_topic.keys() {
+                if self.topic_id_for_name(name) == *topic_id {
+                    return Some(name.clone());
+                }
+            }
+            return None;
+        }
         {
             let topics = self.topics.read();
             for name in topics.keys() {
@@ -996,6 +1446,20 @@ impl ClusterState {
 
     /// Returns the sorted list of provisioned partition indices for `topic` (if it exists).
     pub fn topic_partition_indices(&self, topic: &str) -> Option<Vec<i32>> {
+        if self.multi_broker.load(Ordering::Relaxed) {
+            let view = self.topology_view.read();
+            let mut indices: Vec<i32> = view
+                .partitions_by_topic
+                .get(topic)?
+                .keys()
+                .copied()
+                .collect();
+            if indices.is_empty() {
+                return None;
+            }
+            indices.sort_unstable();
+            return Some(indices);
+        }
         let partitions = self.partitions.read();
         let topic_parts = partitions.get(topic)?;
         let mut indices: Vec<i32> = topic_parts.iter_partitions().map(|(idx, _)| idx).collect();
@@ -1021,51 +1485,148 @@ impl ClusterState {
     }
 
     /// Constructs a `MetadataResponse` supporting both topic names and v10+ Topic UUID lookups.
+    /// In multi-broker mode, reads from a single immutable `Arc<TopologyView>` snapshot so
+    /// brokers, controller_id, topics, and partition leaders are guaranteed consistent.
     pub fn build_metadata_for_request(
         &self,
         requested_topics: Option<&[String]>,
         requested_topic_ids: &[[u8; 16]],
         allow_auto_create: bool,
     ) -> MetadataResponse {
-        let brokers = vec![BrokerMetadata {
-            node_id: self.node_id,
-            host: self.host(),
-            port: self.port(),
-            rack: None,
-        }];
+        let is_multi = self.multi_broker.load(Ordering::Relaxed);
+        let multi_view = if is_multi {
+            Some(Arc::clone(&*self.topology_view.read()))
+        } else {
+            None
+        };
 
-        let partitions = self.partitions.read();
-        let mut topic_map: HashMap<String, Vec<i32>> = HashMap::new();
+        let brokers = if let Some(ref view) = multi_view {
+            if view.brokers.is_empty() {
+                vec![BrokerMetadata {
+                    node_id: self.node_id,
+                    host: self.host(),
+                    port: self.port(),
+                    rack: self.rack.read().clone(),
+                }]
+            } else {
+                view.brokers
+                    .iter()
+                    .map(|b| BrokerMetadata {
+                        node_id: b.node_id,
+                        host: b.host.clone(),
+                        port: b.port,
+                        rack: b.rack.clone(),
+                    })
+                    .collect()
+            }
+        } else {
+            vec![BrokerMetadata {
+                node_id: self.node_id,
+                host: self.host(),
+                port: self.port(),
+                rack: self.rack.read().clone(),
+            }]
+        };
+        let controller_id = if let Some(ref view) = multi_view {
+            if view.controller_id >= 0 {
+                view.controller_id
+            } else {
+                self.node_id
+            }
+        } else {
+            self.node_id
+        };
 
-        match requested_topics {
-            Some(req_t) => {
-                for t in req_t {
-                    if let Some(topic_parts) = partitions.get(t) {
-                        let indices: Vec<i32> =
-                            topic_parts.iter_partitions().map(|(idx, _)| idx).collect();
-                        if !indices.is_empty() {
-                            topic_map.insert(t.clone(), indices);
+        let mut topic_map: HashMap<String, Vec<(i32, i32, i32)>> = HashMap::new();
+
+        if let Some(ref view) = multi_view {
+            match requested_topics {
+                Some(req_t) => {
+                    for t in req_t {
+                        if let Some(pmap) = view.partitions_by_topic.get(t) {
+                            let entries: Vec<(i32, i32, i32)> = pmap
+                                .values()
+                                .map(|pa| (pa.partition, pa.leader_node_id, pa.leader_epoch))
+                                .collect();
+                            if !entries.is_empty() {
+                                topic_map.insert(t.clone(), entries);
+                            }
+                        }
+                    }
+                }
+                None => {
+                    for (t_name, pmap) in &view.partitions_by_topic {
+                        let entries: Vec<(i32, i32, i32)> = pmap
+                            .values()
+                            .map(|pa| (pa.partition, pa.leader_node_id, pa.leader_epoch))
+                            .collect();
+                        if !entries.is_empty() {
+                            topic_map.insert(t_name.clone(), entries);
                         }
                     }
                 }
             }
-            None => {
-                for (topic_name, topic_parts) in partitions.iter() {
-                    let indices: Vec<i32> =
-                        topic_parts.iter_partitions().map(|(idx, _)| idx).collect();
-                    if !indices.is_empty() {
-                        topic_map.insert(topic_name.clone(), indices);
+        } else {
+            let partitions = self.partitions.read();
+            match requested_topics {
+                Some(req_t) => {
+                    for t in req_t {
+                        if let Some(topic_parts) = partitions.get(t) {
+                            let indices: Vec<(i32, i32, i32)> = topic_parts
+                                .iter_partitions()
+                                .map(|(idx, _)| (idx, self.node_id, 0))
+                                .collect();
+                            if !indices.is_empty() {
+                                topic_map.insert(t.clone(), indices);
+                            }
+                        }
+                    }
+                }
+                None => {
+                    for (topic_name, topic_parts) in partitions.iter() {
+                        let indices: Vec<(i32, i32, i32)> = topic_parts
+                            .iter_partitions()
+                            .map(|(idx, _)| (idx, self.node_id, 0))
+                            .collect();
+                        if !indices.is_empty() {
+                            topic_map.insert(topic_name.clone(), indices);
+                        }
                     }
                 }
             }
         }
-        drop(partitions);
 
         let mut unknown_topic_ids: Vec<[u8; 16]> = Vec::new();
         for tid in requested_topic_ids {
-            if let Some(name) = self.topic_name_for_id(tid) {
+            if let Some(ref view) = multi_view {
+                let resolved_name = view
+                    .topics
+                    .keys()
+                    .chain(view.partitions_by_topic.keys())
+                    .find(|name| self.topic_id_for_name(name) == *tid)
+                    .cloned();
+                if let Some(name) = resolved_name {
+                    if let Some(pmap) = view.partitions_by_topic.get(&name) {
+                        let entries: Vec<(i32, i32, i32)> = pmap
+                            .values()
+                            .map(|pa| (pa.partition, pa.leader_node_id, pa.leader_epoch))
+                            .collect();
+                        if !entries.is_empty() {
+                            topic_map.insert(name, entries);
+                            continue;
+                        }
+                    }
+                }
+                unknown_topic_ids.push(*tid);
+            } else if let Some(name) = self.topic_name_for_id(tid) {
                 if let Some(indices) = self.topic_partition_indices(&name) {
-                    topic_map.insert(name, indices);
+                    topic_map.insert(
+                        name,
+                        indices
+                            .into_iter()
+                            .map(|idx| (idx, self.node_id, 0))
+                            .collect(),
+                    );
                 } else {
                     unknown_topic_ids.push(*tid);
                 }
@@ -1078,9 +1639,9 @@ impl ClusterState {
         if let Some(req_t) = requested_topics {
             for t in req_t {
                 if !topic_map.contains_key(t) {
-                    if allow_auto_create {
+                    if allow_auto_create && !is_multi {
                         let _ = self.get_or_create_partition_by_name(t, 0);
-                        topic_map.insert(t.clone(), vec![0]);
+                        topic_map.insert(t.clone(), vec![(0, self.node_id, 0)]);
                     } else {
                         not_found_topics.push(t.clone());
                     }
@@ -1089,17 +1650,17 @@ impl ClusterState {
         }
 
         let mut topics = Vec::new();
-        for (topic_name, mut p_indices) in topic_map {
-            p_indices.sort_unstable();
-            let mut part_metas = Vec::new();
-            for p_idx in p_indices {
+        for (topic_name, mut p_entries) in topic_map {
+            p_entries.sort_unstable_by_key(|&(p_idx, _, _)| p_idx);
+            let mut part_metas = Vec::with_capacity(p_entries.len());
+            for (p_idx, leader_id, leader_epoch) in p_entries {
                 part_metas.push(PartitionMetadata {
                     error_code: KafkaErrorCode::None,
                     partition_index: p_idx,
-                    leader_id: self.node_id,
-                    leader_epoch: 0,
-                    replica_nodes: vec![self.node_id],
-                    isr_nodes: vec![self.node_id],
+                    leader_id,
+                    leader_epoch,
+                    replica_nodes: vec![leader_id],
+                    isr_nodes: vec![leader_id],
                 });
             }
 
@@ -1137,7 +1698,7 @@ impl ClusterState {
             throttle_time_ms: 0,
             brokers,
             cluster_id: Some(self.cluster_id.clone()),
-            controller_id: self.node_id,
+            controller_id,
             topics,
         }
     }

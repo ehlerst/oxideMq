@@ -2,9 +2,11 @@ use bytes::{BufMut, Bytes, BytesMut};
 use clap::Parser;
 use oxidemq_protocol::header::{RequestHeader, ResponseHeader};
 use oxidemq_protocol::messages::{
+    CreatableTopic, CreateTopicsRequest, CreateTopicsResponse, MetadataRequest, MetadataResponse,
     PartitionProduceData, ProduceRequest, ProduceResponse, TopicProduceData,
 };
-use oxidemq_protocol::ApiKey;
+use oxidemq_protocol::{ApiKey, KafkaErrorCode};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -56,6 +58,97 @@ struct Args {
     /// TLS SNI server name for certificate validation
     #[arg(long, default_value = "localhost")]
     tls_server_name: String,
+
+    /// Kafka Produce acks setting (1 = leader WAL, -1 = all / sync S3 when OXIDEMQ_S3_SYNC_ACKS_ALL=true)
+    #[arg(long, default_value_t = 1, allow_hyphen_values = true)]
+    acks: i16,
+
+    /// Discover cluster Metadata from --broker and route each partition to its authoritative leader
+    #[arg(long, default_value_t = false)]
+    cluster: bool,
+}
+
+async fn send_rpc_plain(
+    stream: &mut TcpStream,
+    api_key: ApiKey,
+    api_version: i16,
+    corr_id: i32,
+    body: &[u8],
+) -> Result<Bytes, Box<dyn std::error::Error>> {
+    let header = RequestHeader::new(api_key, api_version, corr_id, Some("oxidemq-bench"));
+    let mut frame = BytesMut::with_capacity(body.len() + 64);
+    header.encode(&mut frame);
+    frame.extend_from_slice(body);
+    let mut wire = BytesMut::with_capacity(frame.len() + 4);
+    wire.put_i32(frame.len() as i32);
+    wire.extend_from_slice(&frame);
+    stream.write_all(&wire).await?;
+    let rlen = stream.read_i32().await? as usize;
+    let mut rbuf = vec![0u8; rlen];
+    stream.read_exact(&mut rbuf).await?;
+    let mut b = Bytes::from(rbuf);
+    let _ = ResponseHeader::decode(&mut b)?;
+    Ok(b)
+}
+
+async fn discover_cluster_leaders(
+    bootstrap: &str,
+    topic: &str,
+    partitions: i32,
+) -> Result<HashMap<i32, String>, Box<dyn std::error::Error>> {
+    let mut s = TcpStream::connect(bootstrap).await?;
+    s.set_nodelay(true)?;
+    // Ensure topic exists with requested partition count
+    let ct = CreateTopicsRequest {
+        topics: vec![CreatableTopic {
+            name: topic.to_string(),
+            num_partitions: partitions,
+            replication_factor: 1,
+            assignments: Vec::new(),
+            configs: Vec::new(),
+        }],
+        timeout_ms: 5000,
+        validate_only: false,
+    };
+    let mut ct_body = BytesMut::new();
+    ct.encode(&mut ct_body, 2);
+    let mut ct_resp_b = send_rpc_plain(&mut s, ApiKey::CreateTopics, 2, 1, &ct_body).await?;
+    let _ = CreateTopicsResponse::decode(&mut ct_resp_b, 2)?;
+
+    let meta_req = MetadataRequest {
+        topics: Some(vec![topic.to_string()]),
+        topic_ids: Vec::new(),
+        allow_auto_topic_creation: false,
+    };
+    let mut m_body = BytesMut::new();
+    meta_req.encode(&mut m_body, 4);
+    let mut m_resp_b = send_rpc_plain(&mut s, ApiKey::Metadata, 4, 2, &m_body).await?;
+    let m_resp = MetadataResponse::decode(&mut m_resp_b, 4)?;
+
+    let broker_addrs: HashMap<i32, String> = m_resp
+        .brokers
+        .into_iter()
+        .map(|b| (b.node_id, format!("{}:{}", b.host, b.port)))
+        .collect();
+    // Warm topology on every discovered broker via Metadata so newly created
+    // partitions are immediately active on all non-originating leaders (~2ms).
+    for addr in broker_addrs.values() {
+        if addr != bootstrap {
+            if let Ok(mut peer) = TcpStream::connect(addr).await {
+                let _ = peer.set_nodelay(true);
+                let _ = send_rpc_plain(&mut peer, ApiKey::Metadata, 4, 3, &m_body).await;
+            }
+        }
+    }
+    let mut leader_map = HashMap::new();
+    if let Some(tm) = m_resp.topics.into_iter().find(|t| t.name == topic) {
+        for p in tm.partitions {
+            if let Some(addr) = broker_addrs.get(&p.leader_id) {
+                leader_map.insert(p.partition_index, addr.clone());
+            }
+        }
+    }
+    Ok(leader_map)
 }
 
 #[tokio::main]
@@ -95,7 +188,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let payload = vec![0x42u8; args.record_size];
     let shared_payload = Arc::new(Bytes::from(payload));
 
+    let cluster_leaders: Arc<Option<HashMap<i32, String>>> = if args.cluster {
+        let map = discover_cluster_leaders(&args.broker, &args.topic, args.partitions).await?;
+        let unique_brokers: std::collections::BTreeSet<&String> = map.values().collect();
+        println!(
+            "Cluster Routing:      ENABLED ({} partitions across {} broker(s): {:?})",
+            map.len(),
+            unique_brokers.len(),
+            unique_brokers
+        );
+        Arc::new(Some(map))
+    } else {
+        Arc::new(None)
+    };
+
     let completed_records = Arc::new(AtomicUsize::new(0));
+    let failed_batches = Arc::new(AtomicUsize::new(0));
     let mut handles = Vec::with_capacity(args.producers);
 
     let tls_connector = if use_tls {
@@ -112,19 +220,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let partitions = args.partitions;
         let records_to_produce = args.records_per_producer;
         let batch_size = args.batch_size;
+        let acks = args.acks;
         let payload = Arc::clone(&shared_payload);
         let counter = Arc::clone(&completed_records);
+        let errors = Arc::clone(&failed_batches);
+        let leaders = Arc::clone(&cluster_leaders);
         let tls_conn = tls_connector.clone();
         let tls_sni = args.tls_server_name.clone();
 
         let handle = tokio::spawn(async move {
             let mut latencies_ms = Vec::new();
-            let tcp_stream = match TcpStream::connect(&broker).await {
-                Ok(s) => s,
+            // In cluster mode, pin each producer worker to a specific partition leader
+            // (partition = producer_idx % partitions) so every worker maintains one
+            // persistent TCP connection straight to its partition's authoritative leader.
+            let target_broker = if let Some(ref map) = *leaders {
+                let assigned_part = (producer_idx as i32) % partitions;
+                map.get(&assigned_part).cloned().unwrap_or(broker)
+            } else {
+                broker
+            };
+            let tcp_stream = match TcpStream::connect(&target_broker).await {
+                Ok(s) => {
+                    let _ = s.set_nodelay(true);
+                    s
+                }
                 Err(e) => {
                     eprintln!(
                         "Producer {} failed to connect to {}: {}",
-                        producer_idx, broker, e
+                        producer_idx, target_broker, e
                     );
                     return latencies_ms;
                 }
@@ -154,8 +277,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             while produced < records_to_produce {
                 let current_batch = (records_to_produce - produced).min(batch_size);
-                let target_partition =
-                    ((producer_idx * 17 + batch_id) as i32).rem_euclid(partitions);
+                let target_partition = if leaders.is_some() {
+                    (producer_idx as i32) % partitions
+                } else {
+                    ((producer_idx * 17 + batch_id) as i32).rem_euclid(partitions)
+                };
 
                 // Build batch payload
                 let mut batch_bytes = BytesMut::with_capacity(current_batch * payload.len());
@@ -164,7 +290,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
 
                 let req = ProduceRequest {
-                    acks: 1,
+                    acks,
                     timeout_ms: 10000,
                     topic_data: vec![TopicProduceData {
                         topic: topic.clone(),
@@ -197,6 +323,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let batch_start = Instant::now();
                 if let Err(e) = stream.write_all(&wire_buf).await {
                     eprintln!("Producer {} send error: {}", producer_idx, e);
+                    errors.fetch_add(1, Ordering::Relaxed);
                     break;
                 }
 
@@ -205,6 +332,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(len) => len as usize,
                     Err(e) => {
                         eprintln!("Producer {} read length error: {}", producer_idx, e);
+                        errors.fetch_add(1, Ordering::Relaxed);
                         break;
                     }
                 };
@@ -212,12 +340,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut resp_buf = vec![0u8; resp_len];
                 if let Err(e) = stream.read_exact(&mut resp_buf).await {
                     eprintln!("Producer {} read response error: {}", producer_idx, e);
+                    errors.fetch_add(1, Ordering::Relaxed);
                     break;
                 }
 
                 let mut resp_bytes = Bytes::from(resp_buf);
+                let mut batch_ok = false;
                 if ResponseHeader::decode(&mut resp_bytes).is_ok() {
-                    let _ = ProduceResponse::decode(&mut resp_bytes, 0);
+                    if let Ok(pr) = ProduceResponse::decode(&mut resp_bytes, 0) {
+                        batch_ok = pr.responses.iter().all(|tr| {
+                            tr.partitions
+                                .iter()
+                                .all(|p| p.error_code == KafkaErrorCode::None)
+                        });
+                    }
+                }
+                if !batch_ok {
+                    errors.fetch_add(1, Ordering::Relaxed);
                 }
 
                 let elapsed_ms = batch_start.elapsed().as_secs_f64() * 1000.0;
@@ -225,7 +364,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 produced += current_batch;
                 batch_id += 1;
-                counter.fetch_add(current_batch, Ordering::Relaxed);
+                if batch_ok {
+                    counter.fetch_add(current_batch, Ordering::Relaxed);
+                }
             }
 
             latencies_ms
@@ -243,6 +384,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let elapsed_secs = start_time.elapsed().as_secs_f64();
     let total_done = completed_records.load(Ordering::Relaxed);
+    let total_errors = failed_batches.load(Ordering::Relaxed);
     let total_mb_done = (total_done * args.record_size) as f64 / (1024.0 * 1024.0);
     let records_per_sec = total_done as f64 / elapsed_secs;
     let mb_per_sec = total_mb_done / elapsed_secs;
@@ -264,8 +406,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("================================================================================");
     println!("Elapsed Time:          {:.3} s", elapsed_secs);
     println!(
-        "Records Produced:      {}/{} (100.0%)",
-        total_done, total_records
+        "Records Produced:      {}/{} ({:.1}%), Batch Errors: {}",
+        total_done,
+        total_records,
+        (total_done as f64 / total_records.max(1) as f64) * 100.0,
+        total_errors
     );
     println!("Data Transferred:      {:.2} MB", total_mb_done);
     println!("Throughput:            {:.0} records/sec", records_per_sec);

@@ -30,6 +30,8 @@ pub struct BrokerMetricsSnapshot {
     pub s3_objects_expired_total: u64,
     pub s3_bytes_expired_total: u64,
     pub wal_segments_purged_total: u64,
+    pub cluster_cas_conflicts_total: u64,
+    pub cluster_failovers_total: u64,
 }
 
 /// Lock-free atomic metrics registry shared across `BrokerEngine` and background workers.
@@ -54,6 +56,8 @@ pub struct BrokerMetrics {
     s3_objects_expired_total: AtomicU64,
     s3_bytes_expired_total: AtomicU64,
     wal_segments_purged_total: AtomicU64,
+    cluster_cas_conflicts_total: AtomicU64,
+    cluster_failovers_total: AtomicU64,
 }
 
 /// RAII guard that decrements `connections_active` when a client connection ends.
@@ -157,6 +161,20 @@ impl BrokerMetrics {
         }
     }
 
+    #[inline(always)]
+    pub fn record_cluster_cas_conflict(&self) {
+        self.cluster_cas_conflicts_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub fn record_cluster_failover(&self, count: u64) {
+        if count > 0 {
+            self.cluster_failovers_total
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
     /// Tracks an active connection and returns a guard that decrements the active
     /// connection gauge automatically on drop.
     #[inline]
@@ -192,6 +210,8 @@ impl BrokerMetrics {
             s3_objects_expired_total: self.s3_objects_expired_total.load(Ordering::Relaxed),
             s3_bytes_expired_total: self.s3_bytes_expired_total.load(Ordering::Relaxed),
             wal_segments_purged_total: self.wal_segments_purged_total.load(Ordering::Relaxed),
+            cluster_cas_conflicts_total: self.cluster_cas_conflicts_total.load(Ordering::Relaxed),
+            cluster_failovers_total: self.cluster_failovers_total.load(Ordering::Relaxed),
         }
     }
 }

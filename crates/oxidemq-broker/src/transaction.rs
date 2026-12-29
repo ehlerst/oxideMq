@@ -45,10 +45,21 @@ impl Default for TransactionCoordinator {
 
 impl TransactionCoordinator {
     pub fn new() -> Self {
+        Self::with_producer_id_base(1000)
+    }
+
+    /// Creates a coordinator with an explicit starting `producer_id` base so multiple
+    /// brokers in a cluster allocate disjoint `producer_id` ranges.
+    pub fn with_producer_id_base(base: i64) -> Self {
         Self {
             transactions: Arc::new(RwLock::new(HashMap::new())),
-            next_producer_id: AtomicI64::new(1000),
+            next_producer_id: AtomicI64::new(base.max(1)),
         }
+    }
+
+    /// Advances the local producer ID counter to at least `min_base` (e.g. from S3-CAS block allocation).
+    pub fn set_producer_id_base_at_least(&self, min_base: i64) {
+        self.next_producer_id.fetch_max(min_base, Ordering::SeqCst);
     }
 
     /// Handles Kafka `InitProducerId` requests.
@@ -188,6 +199,21 @@ impl TransactionCoordinator {
             return Err(KafkaErrorCode::InvalidProducerEpoch);
         }
 
+        // In multi-broker mode, verify leadership of ALL participating partitions BEFORE
+        // draining `meta.partitions` or transitioning `meta.state` so a retried `EndTxn`
+        // can never silently commit with an empty partition set (NEW-H3).
+        if cluster_state.is_multi_broker() {
+            for tp in &meta.partitions {
+                if !cluster_state.is_partition_leader(&tp.topic, tp.partition)
+                    || cluster_state
+                        .get_partition_by_name(&tp.topic, tp.partition)
+                        .is_none()
+                {
+                    return Err(KafkaErrorCode::NotLeaderOrFollower);
+                }
+            }
+        }
+
         let partitions: Vec<TopicPartition> = meta.partitions.drain().collect();
         meta.state = if committed {
             TransactionState::PrepareCommit
@@ -196,9 +222,14 @@ impl TransactionCoordinator {
         };
         meta.last_update = Instant::now();
 
-        // Inject control batch to every partition participating in the transaction
         for tp in partitions {
-            let partition = cluster_state.get_or_create_partition(&tp);
+            let partition = if cluster_state.is_multi_broker() {
+                cluster_state
+                    .get_partition_by_name(&tp.topic, tp.partition)
+                    .ok_or(KafkaErrorCode::NotLeaderOrFollower)?
+            } else {
+                cluster_state.get_or_create_partition(&tp)
+            };
             let ctrl_batch = encode_control_batch(0, producer_id, producer_epoch, committed);
             let (base_offset, _) = partition
                 .append_records(ctrl_batch)

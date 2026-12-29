@@ -1197,6 +1197,22 @@ fn encode_otlp_metrics_payload(
         snap.wal_segments_purged_total,
     ));
     metric_list.push(OtlpMetric::counter_u64(
+        "oxidemq.cluster.cas_conflicts",
+        "Total S3 conditional CAS retries during cluster topology updates",
+        "",
+        start_time_unix_nano,
+        &now_nanos,
+        snap.cluster_cas_conflicts_total,
+    ));
+    metric_list.push(OtlpMetric::counter_u64(
+        "oxidemq.cluster.failovers",
+        "Total partition leadership failovers reconciled across the cluster",
+        "",
+        start_time_unix_nano,
+        &now_nanos,
+        snap.cluster_failovers_total,
+    ));
+    metric_list.push(OtlpMetric::counter_u64(
         "oxidemq.cache.log_hits",
         "Total Tier 1 LogCache read hits",
         "",

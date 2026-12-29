@@ -9,13 +9,36 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-/// Object storage abstraction for S3 / RustStack S3.
+/// Result of an atomic conditional S3 upload (`If-None-Match: *` or `If-Match: <etag>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CasPutResult {
+    /// Conditional write succeeded and produced the returned object ETag.
+    Written { etag: String },
+    /// Precondition failed (HTTP 412 / 409): concurrent modification or object already exists.
+    PreconditionFailed,
+}
+
+/// Object storage abstraction for S3 / MinIO / Garage / RustStack S3.
 pub trait ObjectStorage: Send + Sync {
     /// Uploads an immutable object to the specified key.
     fn put_object(&self, key: &str, data: Bytes) -> Result<()>;
 
     /// Retrieves an entire object from storage.
     fn get_object(&self, key: &str) -> Result<Bytes>;
+
+    /// Retrieves an object along with its opaque ETag for optimistic CAS updates.
+    fn get_object_with_etag(&self, key: &str) -> Result<Option<(Bytes, String)>>;
+
+    /// Atomically creates an object only if it does not already exist (`If-None-Match: *`).
+    fn put_object_if_none_match(&self, key: &str, data: Bytes) -> Result<CasPutResult>;
+
+    /// Atomically replaces an object only if its current ETag equals `expected_etag` (`If-Match`).
+    fn put_object_if_match(
+        &self,
+        key: &str,
+        expected_etag: &str,
+        data: Bytes,
+    ) -> Result<CasPutResult>;
 
     /// Retrieves a byte range `[start, end]` (inclusive) from the specified object.
     fn get_object_range(&self, key: &str, start: u64, end: u64) -> Result<Bytes>;
@@ -34,7 +57,8 @@ pub trait ObjectStorage: Send + Sync {
 /// and nanosecond microbenchmarks.
 #[derive(Debug, Default)]
 pub struct MemoryObjectStorage {
-    objects: Arc<RwLock<HashMap<String, Bytes>>>,
+    objects: Arc<RwLock<HashMap<String, (Bytes, String)>>>,
+    next_etag_seq: AtomicU64,
     put_count: AtomicU64,
     get_count: AtomicU64,
     bytes_stored: AtomicU64,
@@ -44,10 +68,16 @@ impl MemoryObjectStorage {
     pub fn new() -> Self {
         Self {
             objects: Arc::new(RwLock::new(HashMap::new())),
+            next_etag_seq: AtomicU64::new(1),
             put_count: AtomicU64::new(0),
             get_count: AtomicU64::new(0),
             bytes_stored: AtomicU64::new(0),
         }
+    }
+
+    fn next_etag(&self, len: usize) -> String {
+        let seq = self.next_etag_seq.fetch_add(1, Ordering::Relaxed);
+        format!("\"mem-{seq:016x}-{len}\"")
     }
 
     pub fn put_count(&self) -> u64 {
@@ -72,8 +102,9 @@ impl MemoryObjectStorage {
 impl ObjectStorage for MemoryObjectStorage {
     fn put_object(&self, key: &str, data: Bytes) -> Result<()> {
         let len = data.len() as u64;
+        let etag = self.next_etag(data.len());
         let mut obs = self.objects.write();
-        if let Some(old) = obs.insert(key.to_string(), data) {
+        if let Some((old, _)) = obs.insert(key.to_string(), (data, etag)) {
             self.bytes_stored
                 .fetch_sub(old.len() as u64, Ordering::Relaxed);
         }
@@ -86,14 +117,56 @@ impl ObjectStorage for MemoryObjectStorage {
         let obs = self.objects.read();
         self.get_count.fetch_add(1, Ordering::Relaxed);
         obs.get(key)
-            .cloned()
+            .map(|(b, _)| b.clone())
             .ok_or_else(|| OxideMqError::Storage(format!("Object not found: {}", key)))
+    }
+
+    fn get_object_with_etag(&self, key: &str) -> Result<Option<(Bytes, String)>> {
+        let obs = self.objects.read();
+        self.get_count.fetch_add(1, Ordering::Relaxed);
+        Ok(obs.get(key).map(|(b, etag)| (b.clone(), etag.clone())))
+    }
+
+    fn put_object_if_none_match(&self, key: &str, data: Bytes) -> Result<CasPutResult> {
+        let mut obs = self.objects.write();
+        if obs.contains_key(key) {
+            return Ok(CasPutResult::PreconditionFailed);
+        }
+        let len = data.len() as u64;
+        let etag = self.next_etag(data.len());
+        obs.insert(key.to_string(), (data, etag.clone()));
+        self.bytes_stored.fetch_add(len, Ordering::Relaxed);
+        self.put_count.fetch_add(1, Ordering::Relaxed);
+        Ok(CasPutResult::Written { etag })
+    }
+
+    fn put_object_if_match(
+        &self,
+        key: &str,
+        expected_etag: &str,
+        data: Bytes,
+    ) -> Result<CasPutResult> {
+        let mut obs = self.objects.write();
+        match obs.get(key) {
+            Some((_, current_etag)) if current_etag == expected_etag => {
+                let len = data.len() as u64;
+                let new_etag = self.next_etag(data.len());
+                if let Some((old, _)) = obs.insert(key.to_string(), (data, new_etag.clone())) {
+                    self.bytes_stored
+                        .fetch_sub(old.len() as u64, Ordering::Relaxed);
+                }
+                self.bytes_stored.fetch_add(len, Ordering::Relaxed);
+                self.put_count.fetch_add(1, Ordering::Relaxed);
+                Ok(CasPutResult::Written { etag: new_etag })
+            }
+            _ => Ok(CasPutResult::PreconditionFailed),
+        }
     }
 
     fn get_object_range(&self, key: &str, start: u64, end: u64) -> Result<Bytes> {
         let obs = self.objects.read();
         self.get_count.fetch_add(1, Ordering::Relaxed);
-        let obj = obs
+        let (obj, _) = obs
             .get(key)
             .ok_or_else(|| OxideMqError::Storage(format!("Object not found: {}", key)))?;
 
@@ -109,7 +182,7 @@ impl ObjectStorage for MemoryObjectStorage {
 
     fn delete_object(&self, key: &str) -> Result<()> {
         let mut obs = self.objects.write();
-        if let Some(data) = obs.remove(key) {
+        if let Some((data, _)) = obs.remove(key) {
             self.bytes_stored
                 .fetch_sub(data.len() as u64, Ordering::Relaxed);
         }
@@ -119,7 +192,7 @@ impl ObjectStorage for MemoryObjectStorage {
     fn delete_objects(&self, keys: &[String]) -> Result<()> {
         let mut obs = self.objects.write();
         for key in keys {
-            if let Some(data) = obs.remove(key) {
+            if let Some((data, _)) = obs.remove(key) {
                 self.bytes_stored
                     .fetch_sub(data.len() as u64, Ordering::Relaxed);
             }
@@ -247,9 +320,7 @@ impl S3ClientStorage {
             .body(ByteStream::from(data))
             .send()
             .await
-            .map_err(|e| {
-                OxideMqError::Storage(format!("S3 PutObject error for key '{key}': {e}"))
-            })?;
+            .map_err(|e| OxideMqError::Storage(Self::format_s3_sdk_error("PutObject", key, &e)))?;
         Ok(())
     }
 
@@ -263,14 +334,11 @@ impl S3ClientStorage {
             .send()
             .await
             .map_err(|e| {
-                let err_str = e.to_string();
-                if err_str.contains("NoSuchKey")
-                    || err_str.contains("404")
-                    || err_str.contains("NotFound")
-                {
+                let (status, code) = Self::extract_s3_error_status_and_code(&e);
+                if code.as_deref() == Some("NoSuchKey") || (status == Some(404) && code.is_none()) {
                     OxideMqError::Storage(format!("Object not found: {key}"))
                 } else {
-                    OxideMqError::Storage(format!("S3 GetObject error for key '{key}': {e}"))
+                    OxideMqError::Storage(Self::format_s3_sdk_error("GetObject", key, &e))
                 }
             })?;
 
@@ -278,6 +346,203 @@ impl S3ClientStorage {
             OxideMqError::Storage(format!("Failed to read S3 body for key '{key}': {e}"))
         })?;
         Ok(body.into_bytes())
+    }
+
+    /// Retrieves an entire object along with its ETag asynchronously (`Ok(None)` on `NoSuchKey`).
+    /// Never misclassifies `NoSuchBucket` or missing ETags as valid responses.
+    pub async fn get_object_with_etag_async(&self, key: &str) -> Result<Option<(Bytes, String)>> {
+        match self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let etag = resp
+                    .e_tag()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        OxideMqError::Storage(format!(
+                            "S3 GetObject response for key '{key}' is missing required ETag header"
+                        ))
+                    })?
+                    .to_string();
+                let body = resp.body.collect().await.map_err(|e| {
+                    OxideMqError::Storage(format!("Failed to read S3 body for key '{key}': {e}"))
+                })?;
+                Ok(Some((body.into_bytes(), etag)))
+            }
+            Err(e) => {
+                let (status, code) = Self::extract_s3_error_status_and_code(&e);
+                if code.as_deref() == Some("NoSuchBucket") {
+                    return Err(OxideMqError::Storage(format!(
+                        "S3 bucket '{}' does not exist (NoSuchBucket) for key '{key}'",
+                        self.bucket
+                    )));
+                }
+                if code.as_deref() == Some("NoSuchKey") || (status == Some(404) && code.is_none()) {
+                    Ok(None)
+                } else {
+                    Err(OxideMqError::Storage(Self::format_s3_sdk_error(
+                        "GetObject",
+                        key,
+                        &e,
+                    )))
+                }
+            }
+        }
+    }
+
+    /// Atomically creates an object if absent using S3 `If-None-Match: *`.
+    pub async fn put_object_if_none_match_async(
+        &self,
+        key: &str,
+        data: Bytes,
+    ) -> Result<CasPutResult> {
+        match self
+            .client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .if_none_match("*")
+            .body(ByteStream::from(data))
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let etag = resp
+                    .e_tag()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        OxideMqError::Storage(format!(
+                            "S3 conditional PutObject (If-None-Match) for key '{key}' returned missing ETag"
+                        ))
+                    })?
+                    .to_string();
+                Ok(CasPutResult::Written { etag })
+            }
+            Err(e) => {
+                let (status, code) = Self::extract_s3_error_status_and_code(&e);
+                if code.as_deref() == Some("NoSuchBucket") {
+                    return Err(OxideMqError::Storage(format!(
+                        "S3 bucket '{}' does not exist (NoSuchBucket) during If-None-Match for '{key}'",
+                        self.bucket
+                    )));
+                }
+                if matches!(status, Some(409 | 412))
+                    || matches!(
+                        code.as_deref(),
+                        Some("PreconditionFailed" | "ConditionalRequestConflict")
+                    )
+                {
+                    Ok(CasPutResult::PreconditionFailed)
+                } else {
+                    Err(OxideMqError::Storage(Self::format_s3_sdk_error(
+                        "PutObject(If-None-Match)",
+                        key,
+                        &e,
+                    )))
+                }
+            }
+        }
+    }
+
+    /// Atomically replaces an object only if its ETag matches `expected_etag` using S3 `If-Match`.
+    pub async fn put_object_if_match_async(
+        &self,
+        key: &str,
+        expected_etag: &str,
+        data: Bytes,
+    ) -> Result<CasPutResult> {
+        if expected_etag.trim().is_empty() {
+            return Err(OxideMqError::Storage(format!(
+                "Refusing conditional PutObject (If-Match) with empty ETag for key '{key}'"
+            )));
+        }
+        match self
+            .client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .if_match(expected_etag)
+            .body(ByteStream::from(data))
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let etag = resp
+                    .e_tag()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        OxideMqError::Storage(format!(
+                            "S3 conditional PutObject (If-Match) for key '{key}' returned missing ETag"
+                        ))
+                    })?
+                    .to_string();
+                Ok(CasPutResult::Written { etag })
+            }
+            Err(e) => {
+                let (status, code) = Self::extract_s3_error_status_and_code(&e);
+                if code.as_deref() == Some("NoSuchBucket") {
+                    return Err(OxideMqError::Storage(format!(
+                        "S3 bucket '{}' does not exist (NoSuchBucket) during If-Match for '{key}'",
+                        self.bucket
+                    )));
+                }
+                if matches!(status, Some(409 | 412))
+                    || matches!(
+                        code.as_deref(),
+                        Some("PreconditionFailed" | "ConditionalRequestConflict" | "NoSuchKey")
+                    )
+                {
+                    Ok(CasPutResult::PreconditionFailed)
+                } else {
+                    Err(OxideMqError::Storage(Self::format_s3_sdk_error(
+                        "PutObject(If-Match)",
+                        key,
+                        &e,
+                    )))
+                }
+            }
+        }
+    }
+
+    fn extract_s3_error_status_and_code<E: aws_sdk_s3::error::ProvideErrorMetadata>(
+        err: &aws_sdk_s3::error::SdkError<E>,
+    ) -> (Option<u16>, Option<String>) {
+        match err {
+            aws_sdk_s3::error::SdkError::ServiceError(se) => {
+                let status = Some(se.raw().status().as_u16());
+                let code = se.err().code().map(str::to_string);
+                (status, code)
+            }
+            _ => (None, None),
+        }
+    }
+
+    /// Formats AWS SDK errors with explicit HTTP status and S3 error code so
+    /// `RetryableObjectStorage` reliably detects 503 / SlowDown / 429 / timeouts.
+    fn format_s3_sdk_error<
+        E: aws_sdk_s3::error::ProvideErrorMetadata + std::fmt::Display + std::fmt::Debug,
+    >(
+        op: &str,
+        key: &str,
+        err: &aws_sdk_s3::error::SdkError<E>,
+    ) -> String {
+        let (status, code) = Self::extract_s3_error_status_and_code(err);
+        match (status, code) {
+            (Some(st), Some(cd)) => {
+                format!("S3 {op} error for key '{key}': HTTP {st} ({cd}): {err}")
+            }
+            (Some(st), None) => format!("S3 {op} error for key '{key}': HTTP {st}: {err}"),
+            (None, Some(cd)) => format!("S3 {op} error for key '{key}': ({cd}): {err}"),
+            (None, None) => format!("S3 {op} error for key '{key}': {err:?}"),
+        }
     }
 
     /// Retrieves a byte range asynchronously.
@@ -292,14 +557,11 @@ impl S3ClientStorage {
             .send()
             .await
             .map_err(|e| {
-                let err_str = e.to_string();
-                if err_str.contains("NoSuchKey")
-                    || err_str.contains("404")
-                    || err_str.contains("NotFound")
-                {
+                let (status, code) = Self::extract_s3_error_status_and_code(&e);
+                if code.as_deref() == Some("NoSuchKey") || (status == Some(404) && code.is_none()) {
                     OxideMqError::Storage(format!("Object not found: {key}"))
                 } else {
-                    OxideMqError::Storage(format!("S3 GetObjectRange error for key '{key}': {e}"))
+                    OxideMqError::Storage(Self::format_s3_sdk_error("GetObjectRange", key, &e))
                 }
             })?;
 
@@ -318,36 +580,45 @@ impl S3ClientStorage {
             .send()
             .await
             .map_err(|e| {
-                OxideMqError::Storage(format!("S3 DeleteObject error for key '{key}': {e}"))
+                OxideMqError::Storage(Self::format_s3_sdk_error("DeleteObject", key, &e))
             })?;
         Ok(())
     }
 
-    /// Deletes multiple objects asynchronously.
+    /// Deletes multiple objects asynchronously, chunking into S3-compliant batches
+    /// of at most 1,000 keys per `DeleteObjects` API call.
     pub async fn delete_objects_async(&self, keys: &[String]) -> Result<()> {
         if keys.is_empty() {
             return Ok(());
         }
 
-        let mut delete_b = Delete::builder();
-        for k in keys {
-            let obj_id = ObjectIdentifier::builder().key(k).build().map_err(|e| {
-                OxideMqError::Storage(format!("Failed to build ObjectIdentifier: {e}"))
+        for chunk in keys.chunks(1000) {
+            let mut delete_b = Delete::builder();
+            for k in chunk {
+                let obj_id = ObjectIdentifier::builder().key(k).build().map_err(|e| {
+                    OxideMqError::Storage(format!("Failed to build ObjectIdentifier: {e}"))
+                })?;
+                delete_b = delete_b.objects(obj_id);
+            }
+
+            let delete = delete_b.build().map_err(|e| {
+                OxideMqError::Storage(format!("Failed to build Delete request: {e}"))
             })?;
-            delete_b = delete_b.objects(obj_id);
+
+            self.client
+                .delete_objects()
+                .bucket(&self.bucket)
+                .delete(delete)
+                .send()
+                .await
+                .map_err(|e| {
+                    OxideMqError::Storage(Self::format_s3_sdk_error(
+                        "DeleteObjects",
+                        chunk.first().map(String::as_str).unwrap_or(""),
+                        &e,
+                    ))
+                })?;
         }
-
-        let delete = delete_b
-            .build()
-            .map_err(|e| OxideMqError::Storage(format!("Failed to build Delete request: {e}")))?;
-
-        self.client
-            .delete_objects()
-            .bucket(&self.bucket)
-            .delete(delete)
-            .send()
-            .await
-            .map_err(|e| OxideMqError::Storage(format!("S3 DeleteObjects error: {e}")))?;
 
         Ok(())
     }
@@ -368,10 +639,9 @@ impl S3ClientStorage {
                 req = req.continuation_token(token);
             }
 
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| OxideMqError::Storage(format!("S3 ListObjectsV2 error: {e:?}")))?;
+            let resp = req.send().await.map_err(|e| {
+                OxideMqError::Storage(Self::format_s3_sdk_error("ListObjectsV2", prefix, &e))
+            })?;
 
             if let Some(contents) = resp.contents {
                 for obj in contents {
@@ -435,6 +705,36 @@ impl ObjectStorage for S3ClientStorage {
         let storage = self.clone();
         let key_str = key.to_string();
         run_storage_future(async move { storage.get_object_async(&key_str).await })
+    }
+
+    fn get_object_with_etag(&self, key: &str) -> Result<Option<(Bytes, String)>> {
+        let storage = self.clone();
+        let key_str = key.to_string();
+        run_storage_future(async move { storage.get_object_with_etag_async(&key_str).await })
+    }
+
+    fn put_object_if_none_match(&self, key: &str, data: Bytes) -> Result<CasPutResult> {
+        let storage = self.clone();
+        let key_str = key.to_string();
+        run_storage_future(
+            async move { storage.put_object_if_none_match_async(&key_str, data).await },
+        )
+    }
+
+    fn put_object_if_match(
+        &self,
+        key: &str,
+        expected_etag: &str,
+        data: Bytes,
+    ) -> Result<CasPutResult> {
+        let storage = self.clone();
+        let key_str = key.to_string();
+        let etag_str = expected_etag.to_string();
+        run_storage_future(async move {
+            storage
+                .put_object_if_match_async(&key_str, &etag_str, data)
+                .await
+        })
     }
 
     fn get_object_range(&self, key: &str, start: u64, end: u64) -> Result<Bytes> {
@@ -517,6 +817,23 @@ impl<S: ObjectStorage> ObjectStorage for RetryableObjectStorage<S> {
         self.execute_with_retry(|s| s.get_object(key))
     }
 
+    fn get_object_with_etag(&self, key: &str) -> Result<Option<(Bytes, String)>> {
+        self.execute_with_retry(|s| s.get_object_with_etag(key))
+    }
+
+    fn put_object_if_none_match(&self, key: &str, data: Bytes) -> Result<CasPutResult> {
+        self.execute_with_retry(|s| s.put_object_if_none_match(key, data.clone()))
+    }
+
+    fn put_object_if_match(
+        &self,
+        key: &str,
+        expected_etag: &str,
+        data: Bytes,
+    ) -> Result<CasPutResult> {
+        self.execute_with_retry(|s| s.put_object_if_match(key, expected_etag, data.clone()))
+    }
+
     fn get_object_range(&self, key: &str, start: u64, end: u64) -> Result<Bytes> {
         self.execute_with_retry(|s| s.get_object_range(key, start, end))
     }
@@ -585,6 +902,20 @@ mod tests {
         }
         fn get_object(&self, key: &str) -> Result<Bytes> {
             self.inner.get_object(key)
+        }
+        fn get_object_with_etag(&self, key: &str) -> Result<Option<(Bytes, String)>> {
+            self.inner.get_object_with_etag(key)
+        }
+        fn put_object_if_none_match(&self, key: &str, data: Bytes) -> Result<CasPutResult> {
+            self.inner.put_object_if_none_match(key, data)
+        }
+        fn put_object_if_match(
+            &self,
+            key: &str,
+            expected_etag: &str,
+            data: Bytes,
+        ) -> Result<CasPutResult> {
+            self.inner.put_object_if_match(key, expected_etag, data)
         }
         fn get_object_range(&self, key: &str, start: u64, end: u64) -> Result<Bytes> {
             self.inner.get_object_range(key, start, end)
@@ -658,6 +989,93 @@ mod tests {
         assert!(retryable_exhaust
             .put_object("k", Bytes::from_static(b"v"))
             .is_err());
+    }
+
+    #[test]
+    fn test_memory_object_storage_cas_linearizability() {
+        let storage = MemoryObjectStorage::new();
+        assert_eq!(storage.get_object_with_etag("topo.json").unwrap(), None);
+
+        // First create-if-absent succeeds
+        let etag1 = match storage
+            .put_object_if_none_match("topo.json", Bytes::from_static(b"{\"epoch\":1}"))
+            .unwrap()
+        {
+            CasPutResult::Written { etag } => etag,
+            CasPutResult::PreconditionFailed => panic!("first create must succeed"),
+        };
+
+        // Second create-if-absent fails with PreconditionFailed
+        assert_eq!(
+            storage
+                .put_object_if_none_match("topo.json", Bytes::from_static(b"{\"epoch\":99}"))
+                .unwrap(),
+            CasPutResult::PreconditionFailed
+        );
+
+        // Read back returns exact data + matching ETag
+        let (data, read_etag) = storage.get_object_with_etag("topo.json").unwrap().unwrap();
+        assert_eq!(data.as_ref(), b"{\"epoch\":1}");
+        assert_eq!(read_etag, etag1);
+
+        // Wrong ETag rejected
+        assert_eq!(
+            storage
+                .put_object_if_match(
+                    "topo.json",
+                    "\"stale-etag\"",
+                    Bytes::from_static(b"{\"epoch\":2}")
+                )
+                .unwrap(),
+            CasPutResult::PreconditionFailed
+        );
+
+        // Matching ETag succeeds and rotates ETag
+        let etag2 = match storage
+            .put_object_if_match("topo.json", &etag1, Bytes::from_static(b"{\"epoch\":2}"))
+            .unwrap()
+        {
+            CasPutResult::Written { etag } => etag,
+            CasPutResult::PreconditionFailed => panic!("matching etag CAS must succeed"),
+        };
+        assert_ne!(etag1, etag2);
+
+        // Reusing etag1 now fails
+        assert_eq!(
+            storage
+                .put_object_if_match("topo.json", &etag1, Bytes::from_static(b"{\"epoch\":3}"))
+                .unwrap(),
+            CasPutResult::PreconditionFailed
+        );
+
+        // Concurrent contention stress: 8 threads x 50 CAS increments = exact 400
+        let shared = Arc::new(MemoryObjectStorage::new());
+        shared
+            .put_object_if_none_match("counter", Bytes::from_static(b"0"))
+            .unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                let st = Arc::clone(&shared);
+                s.spawn(move || {
+                    for _ in 0..50 {
+                        loop {
+                            let (bytes, etag) =
+                                st.get_object_with_etag("counter").unwrap().unwrap();
+                            let val: u64 = std::str::from_utf8(&bytes).unwrap().parse().unwrap();
+                            let next = Bytes::from((val + 1).to_string());
+                            if matches!(
+                                st.put_object_if_match("counter", &etag, next).unwrap(),
+                                CasPutResult::Written { .. }
+                            ) {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let (final_bytes, _) = shared.get_object_with_etag("counter").unwrap().unwrap();
+        assert_eq!(std::str::from_utf8(&final_bytes).unwrap(), "400");
     }
 
     #[test]
@@ -786,19 +1204,66 @@ mod tests {
                 "/{bucket}/{*key}",
                 axum::routing::put({
                     let store = Arc::clone(&store_put);
-                    move |Path((_bucket, key)): Path<(String, String)>, body: axum::body::Bytes| {
+                    let etag_seq = Arc::new(AtomicU64::new(1));
+                    move |Path((bucket, key)): Path<(String, String)>, headers: HeaderMap, body: axum::body::Bytes| {
                         let store = Arc::clone(&store);
+                        let etag_seq = Arc::clone(&etag_seq);
                         async move {
-                            store.lock().await.insert(key, Bytes::copy_from_slice(&body));
-                            StatusCode::OK.into_response()
+                            if bucket == "missing-bucket" {
+                                let err_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist.</Message></Error>";
+                                return Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .header("content-type", "application/xml")
+                                    .body(axum::body::Body::from(err_xml))
+                                    .unwrap();
+                            }
+                            let mut s = store.lock().await;
+                            let current_etag = s.get(&key).map(|v| format!("\"mock-etag-{}-{}\"", key.len(), v.len()));
+                            if let Some(inm) = headers.get("if-none-match").and_then(|h| h.to_str().ok()) {
+                                if inm == "*" && current_etag.is_some() {
+                                    let err_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold</Message></Error>";
+                                    return Response::builder()
+                                        .status(StatusCode::PRECONDITION_FAILED)
+                                        .header("content-type", "application/xml")
+                                        .body(axum::body::Body::from(err_xml))
+                                        .unwrap();
+                                }
+                            }
+                            if let Some(im) = headers.get("if-match").and_then(|h| h.to_str().ok()) {
+                                if current_etag.as_deref() != Some(im) {
+                                    let err_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>PreconditionFailed</Code><Message>ETag mismatch</Message></Error>";
+                                    return Response::builder()
+                                        .status(StatusCode::PRECONDITION_FAILED)
+                                        .header("content-type", "application/xml")
+                                        .body(axum::body::Body::from(err_xml))
+                                        .unwrap();
+                                }
+                            }
+                            let new_bytes = Bytes::copy_from_slice(&body);
+                            let _ = etag_seq.fetch_add(1, Ordering::Relaxed);
+                            let new_etag = format!("\"mock-etag-{}-{}\"", key.len(), new_bytes.len());
+                            s.insert(key, new_bytes);
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("etag", new_etag)
+                                .body(axum::body::Body::empty())
+                                .unwrap()
                         }
                     }
                 })
                 .get({
                     let store = Arc::clone(&store_get);
-                    move |Path((_bucket, key)): Path<(String, String)>, Query(params): Query<HashMap<String, String>>, headers: HeaderMap| {
+                    move |Path((bucket, key)): Path<(String, String)>, Query(params): Query<HashMap<String, String>>, headers: HeaderMap| {
                         let store = Arc::clone(&store);
                         async move {
+                            if bucket == "missing-bucket" {
+                                let err_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist.</Message></Error>";
+                                return Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .header("content-type", "application/xml")
+                                    .body(axum::body::Body::from(err_xml))
+                                    .unwrap();
+                            }
                             if params.contains_key("list-type") || key.is_empty() {
                                 let prefix = params.get("prefix").cloned().unwrap_or_default();
                                 let s = store.lock().await;
@@ -828,6 +1293,7 @@ mod tests {
                             let s = store.lock().await;
                             match s.get(&key) {
                                 Some(val) => {
+                                    let etag = format!("\"mock-etag-{}-{}\"", key.len(), val.len());
                                     if let Some(range_val) = headers.get("range").and_then(|h| h.to_str().ok()) {
                                         if let Some(range_str) = range_val.strip_prefix("bytes=") {
                                             let parts: Vec<&str> = range_str.split('-').collect();
@@ -837,12 +1303,14 @@ mod tests {
                                             let slice = &val[start..=end];
                                             return Response::builder()
                                                 .status(StatusCode::PARTIAL_CONTENT)
+                                                .header("etag", etag)
                                                 .body(axum::body::Body::from(slice.to_vec()))
                                                 .unwrap();
                                         }
                                     }
                                     Response::builder()
                                         .status(StatusCode::OK)
+                                        .header("etag", etag)
                                         .body(axum::body::Body::from(val.to_vec()))
                                         .unwrap()
                                 }
@@ -959,5 +1427,76 @@ mod tests {
             .await
             .unwrap();
         assert!(storage.get_object_async("async-key").await.is_err());
+
+        // Test real HTTP Conditional CAS (If-None-Match / If-Match / ETag / 412 / NoSuchKey / NoSuchBucket)
+        assert_eq!(
+            storage
+                .get_object_with_etag_async("cas/topo.json")
+                .await
+                .unwrap(),
+            None
+        );
+        let etag1 = match storage
+            .put_object_if_none_match_async("cas/topo.json", Bytes::from_static(b"v1"))
+            .await
+            .unwrap()
+        {
+            CasPutResult::Written { etag } => etag,
+            CasPutResult::PreconditionFailed => panic!("initial If-None-Match must succeed"),
+        };
+        assert_eq!(
+            storage
+                .put_object_if_none_match_async("cas/topo.json", Bytes::from_static(b"v1-dup"))
+                .await
+                .unwrap(),
+            CasPutResult::PreconditionFailed
+        );
+        let (got_bytes, got_etag) = storage
+            .get_object_with_etag_async("cas/topo.json")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_bytes.as_ref(), b"v1");
+        assert_eq!(got_etag, etag1);
+        assert_eq!(
+            storage
+                .put_object_if_match_async(
+                    "cas/topo.json",
+                    "\"wrong-etag\"",
+                    Bytes::from_static(b"v2")
+                )
+                .await
+                .unwrap(),
+            CasPutResult::PreconditionFailed
+        );
+        let etag2 = match storage
+            .put_object_if_match_async("cas/topo.json", &etag1, Bytes::from_static(b"v2-longer"))
+            .await
+            .unwrap()
+        {
+            CasPutResult::Written { etag } => etag,
+            CasPutResult::PreconditionFailed => panic!("matching If-Match must succeed"),
+        };
+        assert_ne!(etag1, etag2);
+        // Empty ETag rejected locally
+        assert!(storage
+            .put_object_if_match_async("cas/topo.json", "", Bytes::from_static(b"bad"))
+            .await
+            .is_err());
+        // NoSuchBucket returns hard Err (never Ok(None) or PreconditionFailed!)
+        let missing_bucket =
+            S3ClientStorage::new("missing-bucket", Some(&endpoint), Some("us-east-1")).unwrap();
+        assert!(missing_bucket
+            .get_object_with_etag_async("any-key")
+            .await
+            .is_err());
+        assert!(missing_bucket
+            .put_object_if_none_match_async("any-key", Bytes::from_static(b"x"))
+            .await
+            .is_err());
+        assert!(missing_bucket
+            .put_object_if_match_async("any-key", "\"e1\"", Bytes::from_static(b"x"))
+            .await
+            .is_err());
     }
 }

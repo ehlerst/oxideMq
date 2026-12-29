@@ -11,8 +11,13 @@
 
 ---
 
-## ✨ Key Capabilities (`v0.9.0`)
+## ✨ Key Capabilities (`v1.0.0`)
 
+- **Zero-Dependency Multi-Broker Stateless Compute Scale-Out on Shared S3 (`v1.0.0`)**:
+  - **S3-CAS Linearizable Coordination**: Multiple stateless `oxidemq` compute nodes share a single S3 bucket with **zero ZooKeeper, etcd, or Raft sidecars** using S3 conditional writes (`If-None-Match: *` / `If-Match: <etag>`).
+  - **Clock-Skew-Immune Liveness & Dual-Layer Fencing**: Zero-contention per-broker lease documents (`_oxidemq/leases/node-{id}.json`) tracked purely on local monotonic `Instant` clocks + S3-side per-stream epoch-fenced manifests (`streams/{id}/manifest.json` with `leader_epoch` and `committed_epoch_ends`) rejecting zombie uploads, compactions, retention deletions, and truncations directly at S3.
+  - **Automatic Failover, Self-Healing & Controlled Rebalance**: Sub-lease-TTL hard `SIGKILL` failover (`5.28s` verified on 5s lease TTL) with zero data loss, automatic crashed-slot self-heal for single-node/StatefulSet restarts alongside live duplicate `node_id` fail-fast detection, CAS-persisted consumer group offsets across coordinator failover, globally disjoint `producer_id` blocks, and controlled scale-out rebalancing (`POST /_oxidemq/cluster/rebalance`).
+  - **Configurable Durability / RPO**: Choose between high-throughput WAL-buffered async S3 upload (default) or **Zero-RPO Synchronous S3 Durability** (`OXIDEMQ_S3_SYNC_ACKS_ALL=true` on `acks=-1`, flushing epoch-fenced objects + manifest CAS to S3 before acknowledging producers).
 - **35 Apache Kafka® Wire Protocol APIs (Kafka 4.x Ready)**: Zero-copy `Bytes`/`BytesMut` framing for `Produce`, vectored `writev` `Fetch` (`v0–v11`) with **KIP-227 Incremental Fetch Sessions** and async `max_wait_ms`/`min_bytes` long-polling, `Metadata` (`v0–v12` with **KIP-516 Topic UUIDs**), `ListOffsets`, **KIP-848 Next-Gen Consumer Group Protocol** (`ConsumerGroupHeartbeat` API key 68 with server-side cooperative `uniform`/`range` assignment), full Classic Consumer Groups (`JoinGroup` v0–v5 with KIP-394 & static membership, `SyncGroup` v0–v3, `Heartbeat` v0–v3, `LeaveGroup` v0–v3, `OffsetCommit`, `OffsetFetch`), Transactions, SASL (`PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`), Deny-precedence Kafka ACLs, `CreateTopics`/`DeleteTopics`/`CreatePartitions`, `DeleteRecords` (KIP-107), and `DescribeConfigs`/`AlterConfigs`.
 - **Diskless S3Stream Storage & Stateless Recovery**:
   - Vectored `FileWal` with streaming hardware CRC32C (`x86_64` SSE4.2 / `aarch64` ARMv8 CRC + Slicing-by-8 fallback) and automatic WAL segment pruning after S3 upload.
@@ -77,6 +82,20 @@ Dataset: `2,000,000 × 1 KiB` records (`1.95 GiB`, 4× `BlockCache` capacity, 8 
 | **Initial Partition Ready** | **178 ms** | 13,404 ms (13.4 s) | **75× faster readiness** |
 | **Idle CPU Utilization** | **0.00%** | 5.15% | **Zero idle CPU** |
 | **OS Thread Count** | **9–15 threads** | 214 threads | **14–24× fewer threads** |
+
+### 4. `v1.0.0` Real NVMe Disk-Backed S3 & Multi-Broker Scale-Out Qualification
+
+Verified against real POSIX NVMe disk-backed S3 (**VersityGW v1.12.0** on NVMe SSD, 8-core/16-thread AMD Ryzen 7 5800H, 28 GiB RAM, `oxidemq-bench --cluster` with strict `KafkaErrorCode::None` validation on every batch, 1 KiB records, batch size 50):
+
+| Qualification Workload (Real NVMe Disk-Backed S3) | Records | Throughput | Bandwidth | P50 / P99 Latency | Errors | Notes & Lifecycle Telemetry |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| **1-Broker Async `FileWal` + S3 + Compaction** | 3,600,000 (3.52 GiB) | **731,438 rec/s** | **714.29 MB/s** | **0.61 ms / 3.48 ms** | **0** | 12.63 MiB idle RSS; 12 compactions |
+| **3-Broker Scale-Out on Shared S3 (`4/4/4` parts)** | 3,600,000 (3.52 GiB) | **620,319 rec/s** *(shared 1 NVMe)* | **605.78 MB/s** | **0.67 ms / 3.09 ms** | **0** | **100% (3,517.8 MiB) flushed to S3** across 3 nodes (`3,273` uploads, `48` compactions, `54` WAL segs purged, `13.1–13.5 MiB` idle RSS/node) |
+| **3-Broker Zero-RPO Sync S3 (`acks=-1`, `SYNC_ACKS_ALL=true`)** | 60,000 (58.59 MiB) | **123,080 rec/s** | **120.20 MB/s** | **4.64 ms / 7.31 ms** | **0** | Every batch synchronously written via S3 `If-None-Match` + `manifest.json` CAS (`400/400/400` per node, `41.8 MiB` RSS) |
+| **1-Broker Durable `FileWal` (`fsync=true`) + S3** | 360,000 (351.56 MiB) | **42,026 rec/s** | **41.04 MB/s** | **14.06 ms / 23.46 ms** | **0** | Single WAL fsync pipeline |
+| **3-Broker Durable `FileWal` (`fsync=true`) + S3** | 360,000 (351.56 MiB) | **70,442 rec/s (+67.6%)** | **68.79 MB/s** | **7.48 ms / 15.84 ms (-46.8% P50)** | **0** | +67.6% throughput & -46.8% P50 latency even sharing 1 NVMe SSD |
+| **Single-Node In-Memory Hot-Path Regression Check** | 3,200,000 (3.13 GiB) | **3,510,241 rec/s** | **3,427.97 MB/s (27.42 Gbps)** | **0.20 ms / 0.36 ms** | **0** | Zero single-node hot-path regression |
+| **3-Broker Chaos: Hard `SIGKILL` Failover + Rebalance** | 132 verified msgs | **5.28 s failover** *(5s TTL)* | Zero-RPO S3 | — | **0 lost** | 120/120 pre-kill records recovered from S3, live duplicate `node_id` rejected (exit 1), `POST /_oxidemq/cluster/rebalance` restored `4/4/4`, `DeleteTopics` left 0 S3 orphans |
 
 ---
 
@@ -165,6 +184,35 @@ oxidemq start \
 | `OXIDEMQ_RETENTION_MS` | `-1` (unlimited) | Default time-based S3 object retention (overridable per topic via `AlterConfigs`) |
 | `OXIDEMQ_RETENTION_BYTES` | `-1` (unlimited) | Default per-partition size-based S3 retention (overridable per topic via `AlterConfigs`) |
 | `OXIDEMQ_RETENTION_CHECK_INTERVAL_SECS` | `30` | Background S3 retention reaper interval |
+| `OXIDEMQ_CLUSTER_MODE` | `false` | Enable multi-broker S3-CAS stateless compute coordination (requires S3 configured) |
+| `OXIDEMQ_NODE_ID` | `1` | Unique numeric broker ID within the cluster |
+| `OXIDEMQ_CLUSTER_ID` | `oxidemq-cluster-1` | Shared cluster identifier enforced via S3 topology validation |
+| `OXIDEMQ_ADVERTISED_HOST` / `OXIDEMQ_ADVERTISED_PORT` | `127.0.0.1` / `9092` | Externally reachable broker endpoint advertised in `Metadata` & `FindCoordinator` |
+| `OXIDEMQ_CLUSTER_LEASE_MS` | `15000` | Monotonic peer failover lease TTL in milliseconds (minimum `3000`) |
+| `OXIDEMQ_CLUSTER_HEARTBEAT_MS` | `3000` | Per-broker S3 lease heartbeat interval in milliseconds |
+| `OXIDEMQ_S3_SYNC_ACKS_ALL` | `false` | When `true`, `Produce` with `acks=-1` synchronously flushes to S3 + manifest CAS before acking (zero-RPO mode) |
+
+### Multi-Broker Stateless Cluster Quickstart (3 Nodes on Shared S3)
+
+```bash
+# Start 3 stateless brokers pointing at the same S3 bucket (no ZooKeeper/etcd/Raft required)
+for i in 1 2 3; do
+  OXIDEMQ_CLUSTER_MODE=true \
+  OXIDEMQ_NODE_ID=$i \
+  OXIDEMQ_CLUSTER_ID=prod-cluster \
+  OXIDEMQ_S3_ENDPOINT=http://s3-backend:9000 \
+  OXIDEMQ_S3_BUCKET=oxidemq-prod \
+  OXIDEMQ_WAL_DIR=/var/lib/oxidemq/wal-$i \
+  OXIDEMQ_ADVERTISED_HOST=127.0.0.1 \
+  OXIDEMQ_ADVERTISED_PORT=$((9091 + i)) \
+  oxidemq start --kafka-port $((9091 + i)) --admin-port $((8081 + i)) \
+    --enable-ssl false --enable-schema-registry false &
+done
+
+# Check readiness (returns 503 if S3 lease expires) & rebalance after scaling out
+curl http://127.0.0.1:8082/_oxidemq/ready
+curl -X POST http://127.0.0.1:8082/_oxidemq/cluster/rebalance
+```
 
 ### Observability: Prometheus `/metrics` & Optional Fail-Open OTLP
 

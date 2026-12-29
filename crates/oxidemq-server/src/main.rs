@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 use oxidemq_broker::chaos::{ChaosEngine, ChaosRule, FaultTarget};
+use oxidemq_broker::cluster_coord::{ClusterCoordConfig, S3ClusterCoordinator};
 use oxidemq_broker::coordinator::GroupCoordinator;
 use oxidemq_broker::handler::BrokerEngine;
 use oxidemq_broker::metrics::BrokerMetrics;
@@ -7,10 +8,13 @@ use oxidemq_broker::router::ClusterState;
 use oxidemq_broker::sasl::{SaslAuthenticator, SaslMechanism};
 use oxidemq_broker::schema_registry::SchemaRegistry;
 use oxidemq_broker::state::{ClusterStateSnapshot, CLUSTER_METADATA_FILENAME};
+use oxidemq_broker::transaction::TransactionCoordinator;
 use oxidemq_broker::AclAuthorizer;
 use oxidemq_core::config::{OxideConfig, WalConfig};
 use oxidemq_s3stream::block_cache::BlockCache;
-use oxidemq_s3stream::client::{MemoryObjectStorage, ObjectStorage, S3ClientStorage};
+use oxidemq_s3stream::client::{
+    MemoryObjectStorage, ObjectStorage, RetryableObjectStorage, S3ClientStorage,
+};
 use oxidemq_s3stream::compactor::StreamCompactor;
 use oxidemq_s3stream::log_cache::LogCache;
 use oxidemq_server::admin::{create_admin_router, AppState};
@@ -462,10 +466,38 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
     let config = OxideConfig::default();
     let start_time = Instant::now();
 
+    let advertised_host = if host == "0.0.0.0" {
+        std::env::var("OXIDEMQ_ADVERTISED_HOST").unwrap_or_else(|_| "127.0.0.1".to_string())
+    } else {
+        host.to_string()
+    };
+    let advertised_port = std::env::var("OXIDEMQ_ADVERTISED_PORT")
+        .ok()
+        .and_then(|p| p.parse::<i32>().ok())
+        .unwrap_or(kafka_port as i32);
+
+    let node_id = std::env::var("OXIDEMQ_NODE_ID")
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(config.broker.node_id);
+    let cluster_id = std::env::var("OXIDEMQ_CLUSTER_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| config.broker.cluster_id.clone());
+    let rack = std::env::var("OXIDEMQ_RACK")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let cluster_mode = std::env::var("OXIDEMQ_CLUSTER_MODE")
+        .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false);
+    let sync_s3_on_acks_all = std::env::var("OXIDEMQ_S3_SYNC_ACKS_ALL")
+        .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false);
+
     info!("=== oxideMq (v{}) Starting ===", env!("CARGO_PKG_VERSION"));
     info!(
-        "Node ID: {}, Cluster ID: {}",
-        config.broker.node_id, config.broker.cluster_id
+        "Node ID: {}, Cluster ID: {}, Cluster Mode: {}, Sync S3 on acks=-1: {}",
+        node_id, cluster_id, cluster_mode, sync_s3_on_acks_all
     );
 
     // 1. Initialize Storage, Cache, and State Layers
@@ -519,7 +551,7 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
             warn!("S3 ensure_bucket failed (continuing): {}", e);
         }
         s3_uploader_enabled = true;
-        Arc::new(s3)
+        Arc::new(RetryableObjectStorage::new(s3, 3, 25))
     } else if let Ok(endpoint) = std::env::var("OXIDEMQ_S3_ENDPOINT") {
         info!(
             "Initializing S3ClientStorage backend with endpoint '{}'",
@@ -531,69 +563,271 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
             warn!("S3 ensure_bucket failed (continuing): {}", e);
         }
         s3_uploader_enabled = true;
-        Arc::new(s3)
+        Arc::new(RetryableObjectStorage::new(s3, 3, 25))
     } else {
+        if cluster_mode {
+            return Err(
+                "OXIDEMQ_CLUSTER_MODE=true requires shared S3 storage (configure OXIDEMQ_S3_BUCKET or OXIDEMQ_S3_ENDPOINT)"
+                    .into(),
+            );
+        }
         info!("Using in-memory Tier 1 storage backend (MemoryObjectStorage)");
         Arc::new(MemoryObjectStorage::new())
     };
     let log_cache = Arc::new(LogCache::new(config.cache.log_cache_size_bytes));
     let block_cache = Arc::new(BlockCache::new(config.cache.block_cache_size_bytes));
 
-    let advertised_host = if host == "0.0.0.0" {
-        std::env::var("OXIDEMQ_ADVERTISED_HOST").unwrap_or_else(|_| "127.0.0.1".to_string())
-    } else {
-        host.to_string()
-    };
-    let advertised_port = std::env::var("OXIDEMQ_ADVERTISED_PORT")
-        .ok()
-        .and_then(|p| p.parse::<i32>().ok())
-        .unwrap_or(kafka_port as i32);
-
     let cluster_state = Arc::new(ClusterState::new(
-        config.broker.node_id,
+        node_id,
         &advertised_host,
         advertised_port,
-        config.broker.cluster_id.clone(),
+        cluster_id.clone(),
         Arc::clone(&wal),
         Arc::clone(&storage),
         log_cache,
         block_cache,
     ));
+    cluster_state.set_rack(rack.clone());
     let coordinator = Arc::new(GroupCoordinator::new());
+    let metrics = Arc::new(BrokerMetrics::new());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut bg_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut txn_coordinator = Arc::new(TransactionCoordinator::new());
 
-    // 1b. Crash / Restart Recovery from persisted metadata, S3 objects, and unuploaded WAL segments
-    if metadata_path.is_some() || s3_uploader_enabled {
-        let rec_cluster = Arc::clone(&cluster_state);
-        let rec_coord = Arc::clone(&coordinator);
-        let rec_meta_path = metadata_path.clone();
-        match tokio::task::spawn_blocking(move || {
-            ClusterStateSnapshot::recover_cluster(
-                &rec_cluster,
-                &rec_coord,
-                rec_meta_path.as_deref(),
-                s3_uploader_enabled,
-            )
-        })
-        .await
-        {
-            Ok(Ok(report)) => {
-                if report.metadata_source.is_some() {
+    // 1b. Multi-broker S3-CAS cluster coordination OR single-node crash recovery
+    let cluster_coord: Option<Arc<S3ClusterCoordinator>> = if cluster_mode {
+        let lease_ttl_ms = std::env::var("OXIDEMQ_CLUSTER_LEASE_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(15_000);
+        let heartbeat_interval_ms = std::env::var("OXIDEMQ_CLUSTER_HEARTBEAT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(3_000);
+        let mut cc_cfg =
+            ClusterCoordConfig::new(node_id, cluster_id, &advertised_host, advertised_port);
+        cc_cfg.rack = rack;
+        cc_cfg.lease_ttl_ms = lease_ttl_ms;
+        cc_cfg.heartbeat_interval_ms = heartbeat_interval_ms;
+
+        let cc = Arc::new(S3ClusterCoordinator::new(
+            cc_cfg,
+            Arc::clone(&storage),
+            Arc::clone(&metrics),
+        ));
+        cc.attach_group_coordinator(Arc::clone(&coordinator));
+
+        // Initial registration with crashed-slot liveness probing (NEW-C1):
+        // - If another broker with our node_id is actively heartbeating -> fail fast immediately.
+        // - If our own prior crashed incarnation still holds a stale lease (e.g. 1-node crash
+        //   or StatefulSet OOMKill restart) -> wait out lease_ttl_ms and cleanly take over!
+        let probe_deadline =
+            Instant::now() + Duration::from_millis(cc.config().effective_lease_ttl_ms() + 3_000);
+        let probe_interval =
+            Duration::from_millis(cc.config().effective_heartbeat_interval_ms().min(1_000));
+        loop {
+            let init_cc = Arc::clone(&cc);
+            let init_cs = Arc::clone(&cluster_state);
+            let init_gc = Arc::clone(&coordinator);
+            match tokio::task::spawn_blocking(move || {
+                init_cc.heartbeat_and_sync_with_groups(&init_cs, Some(&init_gc))
+            })
+            .await
+            {
+                Ok(Ok(topo)) => {
                     info!(
-                        "Recovered broker state: {} topic(s), {} partition(s), {} S3 object(s), {} WAL record(s) replayed, {} consumer group(s)",
-                        report.topics_restored,
-                        report.partitions_restored,
-                        report.s3_objects_recovered,
-                        report.wal_records_replayed,
-                        report.consumer_groups_restored
+                        "Multi-broker S3-CAS cluster mode active: node_id={}, incarnation={}, controller_id={}, epoch={}, alive_brokers={}, lease_ms={}, heartbeat_ms={}",
+                        node_id,
+                        cc.incarnation_id(),
+                        topo.controller_id,
+                        topo.epoch,
+                        topo.brokers.len(),
+                        cc.config().effective_lease_ttl_ms(),
+                        cc.config().effective_heartbeat_interval_ms()
                     );
+                    break;
+                }
+                Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    if msg.contains("confirmed live") || msg.contains("Cluster ID mismatch") {
+                        error!("Fatal cluster configuration error: {}", msg);
+                        return Err(msg.into());
+                    }
+                    if msg.contains("lease still active") && Instant::now() < probe_deadline {
+                        info!(
+                            "Waiting for prior incarnation of node_id={} to confirm liveness or expire...",
+                            node_id
+                        );
+                        tokio::time::sleep(probe_interval).await;
+                        continue;
+                    }
+                    if msg.contains("Duplicate node_id") {
+                        error!("Fatal cluster configuration error: {}", msg);
+                        return Err(msg.into());
+                    }
+                    warn!(
+                        "Initial S3-CAS cluster registration failed (will retry on heartbeat): {}",
+                        msg
+                    );
+                    break;
+                }
+                Err(e) => {
+                    warn!("Initial S3-CAS cluster registration join error: {}", e);
+                    break;
                 }
             }
-            Ok(Err(e)) => warn!("Startup recovery encountered an error (continuing): {}", e),
-            Err(e) => warn!("Startup recovery task join error (continuing): {}", e),
         }
-    }
 
-    let metrics = Arc::new(BrokerMetrics::new());
+        // Allocate globally unique producer_id block via S3 CAS to prevent cross-broker PID collisions (C3).
+        let pid_cc = Arc::clone(&cc);
+        match tokio::task::spawn_blocking(move || pid_cc.allocate_producer_id_block()).await {
+            Ok(Ok(pid_base)) => {
+                info!(
+                    "Allocated globally unique producer_id block starting at {} for node_id={}",
+                    pid_base, node_id
+                );
+                txn_coordinator = Arc::new(TransactionCoordinator::with_producer_id_base(pid_base));
+            }
+            Ok(Err(e)) => {
+                warn!(
+                    "Failed to allocate producer_id block from S3 CAS (falling back to node-spaced base): {}",
+                    e
+                );
+                let fallback_base = ((node_id.max(1) as i64) * 1_000_000).max(1_000_000);
+                txn_coordinator =
+                    Arc::new(TransactionCoordinator::with_producer_id_base(fallback_base));
+            }
+            Err(e) => warn!("producer_id allocation task join error: {}", e),
+        }
+
+        // Replay any unuploaded local FileWal records for partitions currently led by this broker (C6).
+        if active_wal_dir.is_some() {
+            let replay_cs = Arc::clone(&cluster_state);
+            match tokio::task::spawn_blocking(move || -> Result<usize, String> {
+                let owned = replay_cs.owned_partitions();
+                if owned.is_empty() {
+                    return Ok(0);
+                }
+                let by_stream: std::collections::HashMap<
+                    u64,
+                    Arc<oxidemq_broker::partition::Partition>,
+                > = owned
+                    .into_iter()
+                    .map(|p| (p.stream.stream_id(), p))
+                    .collect();
+                let records = replay_cs
+                    .wal()
+                    .read_all_records()
+                    .map_err(|e| format!("Local WAL recovery failed: {}", e))?;
+                let mut replayed = 0usize;
+                for rec in records {
+                    if let Some(part) = by_stream.get(&rec.stream_id) {
+                        if rec.offset >= part.stream.uploaded_offset()
+                            && rec.offset >= part.stream.start_offset()
+                        {
+                            let count = if rec.payload.len() >= 27 && rec.payload[16] == 2 {
+                                let delta = i32::from_be_bytes([
+                                    rec.payload[23],
+                                    rec.payload[24],
+                                    rec.payload[25],
+                                    rec.payload[26],
+                                ]);
+                                (delta as i64).max(0) + 1
+                            } else {
+                                1
+                            };
+                            part.stream.replay_record(rec.offset, rec.payload, count);
+                            replayed += 1;
+                        }
+                    }
+                }
+                Ok(replayed)
+            })
+            .await
+            {
+                Ok(Ok(n)) if n > 0 => {
+                    info!(
+                        "Replayed {} unuploaded local FileWal record(s) into owned cluster partitions",
+                        n
+                    );
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => warn!("{}", e),
+                Err(e) => warn!("Cluster local WAL replay join error: {}", e),
+            }
+        }
+
+        // Background lease renewal, peer liveness reconciliation, and automatic failover loop
+        let hb_cc = Arc::clone(&cc);
+        let hb_cs = Arc::clone(&cluster_state);
+        let hb_gc = Arc::clone(&coordinator);
+        let mut hb_shutdown = shutdown_rx.clone();
+        let hb_interval = Duration::from_millis(cc.config().effective_heartbeat_interval_ms());
+        bg_handles.push(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(hb_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = hb_shutdown.changed() => {
+                        if *hb_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let c = Arc::clone(&hb_cc);
+                        let s = Arc::clone(&hb_cs);
+                        let g = Arc::clone(&hb_gc);
+                        match tokio::task::spawn_blocking(move || {
+                            c.heartbeat_and_sync_with_groups(&s, Some(&g))
+                        })
+                        .await
+                        {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => {
+                                warn!("Cluster S3-CAS heartbeat/sync failed (local lease will fence on expiry): {}", e);
+                            }
+                            Err(e) => warn!("Cluster heartbeat task join error: {}", e),
+                        }
+                    }
+                }
+            }
+        }));
+
+        Some(cc)
+    } else {
+        if metadata_path.is_some() || s3_uploader_enabled {
+            let rec_cluster = Arc::clone(&cluster_state);
+            let rec_coord = Arc::clone(&coordinator);
+            let rec_meta_path = metadata_path.clone();
+            match tokio::task::spawn_blocking(move || {
+                ClusterStateSnapshot::recover_cluster(
+                    &rec_cluster,
+                    &rec_coord,
+                    rec_meta_path.as_deref(),
+                    s3_uploader_enabled,
+                )
+            })
+            .await
+            {
+                Ok(Ok(report)) => {
+                    if report.metadata_source.is_some() {
+                        info!(
+                            "Recovered broker state: {} topic(s), {} partition(s), {} S3 object(s), {} WAL record(s) replayed, {} consumer group(s)",
+                            report.topics_restored,
+                            report.partitions_restored,
+                            report.s3_objects_recovered,
+                            report.wal_records_replayed,
+                            report.consumer_groups_restored
+                        );
+                    }
+                }
+                Ok(Err(e)) => warn!("Startup recovery encountered an error (continuing): {}", e),
+                Err(e) => warn!("Startup recovery task join error (continuing): {}", e),
+            }
+        }
+        None
+    };
 
     let otlp_metrics_guard = match resolve_otlp_metrics_endpoint(otlp_metrics_endpoint) {
         Some(raw) => {
@@ -644,19 +878,35 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
             .max(1);
         let uploader_state = Arc::clone(&cluster_state);
         let uploader_metrics = Arc::clone(&metrics);
+        let uploader_cc = cluster_coord.clone();
+        let mut uploader_shutdown = shutdown_rx.clone();
         let wal_purge_enabled = active_wal_dir.is_some();
         info!(
             "Spawning background S3Stream uploader (interval={}ms, batch_bytes={}, concurrency={}, wal_purge={})",
             upload_interval_ms, batch_bytes, max_concurrency, wal_purge_enabled
         );
-        tokio::spawn(async move {
+        bg_handles.push(tokio::spawn(async move {
             let sem = Arc::new(Semaphore::new(max_concurrency));
+            let mut in_flight: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
             let mut ticker = tokio::time::interval(Duration::from_millis(upload_interval_ms));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last_purge = Instant::now();
             loop {
-                ticker.tick().await;
-                let partitions = uploader_state.all_partitions();
+                while in_flight.try_join_next().is_some() {}
+                tokio::select! {
+                    _ = uploader_shutdown.changed() => {
+                        if *uploader_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {}
+                }
+                if let Some(ref cc) = uploader_cc {
+                    if !cc.is_local_lease_valid() {
+                        continue;
+                    }
+                }
+                let partitions = uploader_state.owned_partitions();
                 for part in &partitions {
                     let stream = Arc::clone(&part.stream);
                     if stream.next_offset() <= stream.uploaded_offset() {
@@ -666,9 +916,21 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
                         break;
                     };
                     let task_metrics = Arc::clone(&uploader_metrics);
-                    tokio::task::spawn_blocking(move || {
+                    let task_cc = uploader_cc.clone();
+                    let task_state = Arc::clone(&uploader_state);
+                    let topic_name = part.topic_partition.topic.clone();
+                    let part_idx = part.topic_partition.partition;
+                    in_flight.spawn_blocking(move || {
                         let _permit = permit;
                         while stream.next_offset() > stream.uploaded_offset() {
+                            // Re-verify lease & partition leadership BEFORE every upload iteration (C1).
+                            if let Some(ref cc) = task_cc {
+                                if !cc.is_local_lease_valid()
+                                    || !task_state.is_partition_leader(&topic_name, part_idx)
+                                {
+                                    break;
+                                }
+                            }
                             match stream.flush_to_s3(batch_bytes) {
                                 Ok(Some((_key, uploaded_bytes))) => {
                                     task_metrics.record_s3_upload(uploaded_bytes as u64);
@@ -689,10 +951,8 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
                 }
 
                 // Safely prune closed WAL segments once all contained records are durably in S3
-                if wal_purge_enabled
-                    && !partitions.is_empty()
-                    && last_purge.elapsed() >= Duration::from_secs(2)
-                {
+                // (also prunes segments for evicted partitions even when `partitions` is empty — H3).
+                if wal_purge_enabled && last_purge.elapsed() >= Duration::from_secs(2) {
                     last_purge = Instant::now();
                     let uploaded_offsets: std::collections::HashMap<u64, i64> = partitions
                         .iter()
@@ -700,7 +960,7 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
                         .collect();
                     let wal_for_purge = Arc::clone(uploader_state.wal());
                     let purge_metrics = Arc::clone(&uploader_metrics);
-                    tokio::task::spawn_blocking(move || {
+                    in_flight.spawn_blocking(move || {
                         match wal_for_purge.purge_uploaded_segments(&uploaded_offsets) {
                             Ok(purged) if purged > 0 => {
                                 purge_metrics.record_wal_segments_purged(purged as u64);
@@ -715,7 +975,9 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
                     });
                 }
             }
-        });
+            // Wait for all in-flight upload/purge tasks to drain cleanly before shutdown proceeds (NEW-M4).
+            while in_flight.join_next().await.is_some() {}
+        }));
 
         // Background S3 Compactor: merges small S3 objects into target-sized compacted objects
         let compact_interval_secs = std::env::var("OXIDEMQ_S3_COMPACT_INTERVAL_SECS")
@@ -733,17 +995,31 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
         ));
         let compactor_state = Arc::clone(&cluster_state);
         let compactor_metrics = Arc::clone(&metrics);
+        let compactor_cc = cluster_coord.clone();
+        let mut compactor_shutdown = shutdown_rx.clone();
         info!(
             "Spawning background S3Stream compactor (interval={}s, target_bytes={})",
             compact_interval_secs, compact_target_bytes
         );
-        tokio::spawn(async move {
+        bg_handles.push(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(compact_interval_secs));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             ticker.tick().await; // skip immediate tick at t=0
             loop {
-                ticker.tick().await;
-                let partitions = compactor_state.all_partitions();
+                tokio::select! {
+                    _ = compactor_shutdown.changed() => {
+                        if *compactor_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {}
+                }
+                if let Some(ref cc) = compactor_cc {
+                    if !cc.is_local_lease_valid() {
+                        continue;
+                    }
+                }
+                let partitions = compactor_state.owned_partitions();
                 for part in partitions {
                     if part.stream.s3_object_count() < 2 {
                         continue;
@@ -751,8 +1027,19 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
                     let comp = Arc::clone(&compactor);
                     let stream = Arc::clone(&part.stream);
                     let c_metrics = Arc::clone(&compactor_metrics);
-                    let _ =
-                        tokio::task::spawn_blocking(move || match comp.compact_stream(&stream) {
+                    let c_cc = compactor_cc.clone();
+                    let c_state = Arc::clone(&compactor_state);
+                    let topic_name = part.topic_partition.topic.clone();
+                    let part_idx = part.topic_partition.partition;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Some(ref cc) = c_cc {
+                            if !cc.is_local_lease_valid()
+                                || !c_state.is_partition_leader(&topic_name, part_idx)
+                            {
+                                return;
+                            }
+                        }
+                        match comp.compact_stream(&stream) {
                             Ok(Some(_)) => {
                                 c_metrics.record_s3_compaction();
                             }
@@ -762,11 +1049,12 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
                                 stream.stream_id(),
                                 e
                             ),
-                        })
-                        .await;
+                        }
+                    })
+                    .await;
                 }
             }
-        });
+        }));
 
         // Background S3 Retention Reaper: enforces per-topic and broker-default retention.ms / retention.bytes
         let retention_interval_secs = std::env::var("OXIDEMQ_RETENTION_CHECK_INTERVAL_SECS")
@@ -784,17 +1072,31 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
             .filter(|&v| v > 0);
         let retention_state = Arc::clone(&cluster_state);
         let retention_metrics = Arc::clone(&metrics);
+        let retention_cc = cluster_coord.clone();
+        let mut retention_shutdown = shutdown_rx.clone();
         info!(
             "Spawning background S3Stream retention reaper (interval={}s, default_ms={:?}, default_bytes={:?})",
             retention_interval_secs, default_retention_ms, default_retention_bytes
         );
-        tokio::spawn(async move {
+        bg_handles.push(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(retention_interval_secs));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             ticker.tick().await; // skip immediate tick at t=0
             loop {
-                ticker.tick().await;
-                let partitions = retention_state.all_partitions();
+                tokio::select! {
+                    _ = retention_shutdown.changed() => {
+                        if *retention_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {}
+                }
+                if let Some(ref cc) = retention_cc {
+                    if !cc.is_local_lease_valid() {
+                        continue;
+                    }
+                }
+                let partitions = retention_state.owned_partitions();
                 let mut any_trimmed = false;
                 for part in partitions {
                     let (ret_ms, ret_bytes) = retention_state.topic_retention(
@@ -807,11 +1109,19 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
                     }
                     let stream = Arc::clone(&part.stream);
                     let r_metrics = Arc::clone(&retention_metrics);
-                    let tp_label = format!(
-                        "{}-{}",
-                        part.topic_partition.topic, part.topic_partition.partition
-                    );
+                    let r_cc = retention_cc.clone();
+                    let r_state = Arc::clone(&retention_state);
+                    let topic_name = part.topic_partition.topic.clone();
+                    let part_idx = part.topic_partition.partition;
+                    let tp_label = format!("{}-{}", topic_name, part_idx);
                     let trimmed = tokio::task::spawn_blocking(move || {
+                        if let Some(ref cc) = r_cc {
+                            if !cc.is_local_lease_valid()
+                                || !r_state.is_partition_leader(&topic_name, part_idx)
+                            {
+                                return false;
+                            }
+                        }
                         match stream.enforce_retention(ret_ms, ret_bytes) {
                             Ok((objs, bytes)) if objs > 0 => {
                                 r_metrics.record_s3_retention_expired(objs as u64, bytes);
@@ -841,11 +1151,11 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
                     retention_state.bump_metadata_version();
                 }
             }
-        });
+        }));
     }
 
-    // Periodic metadata checkpointing (only writes when topology or consumer group state changes)
-    if metadata_path.is_some() || s3_uploader_enabled {
+    // Periodic single-node metadata checkpointing (in multi-broker mode, S3-CAS topology is authoritative)
+    if cluster_coord.is_none() && (metadata_path.is_some() || s3_uploader_enabled) {
         let ckpt_cluster = Arc::clone(&cluster_state);
         let ckpt_coord = Arc::clone(&coordinator);
         let ckpt_path = metadata_path.clone();
@@ -929,15 +1239,20 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
         );
     }
 
-    let broker_engine = Arc::new(
+    let mut engine_builder =
         BrokerEngine::new(Arc::clone(&cluster_state), Arc::clone(&coordinator))
+            .with_txn_coordinator(txn_coordinator)
             .with_chaos(Arc::clone(&chaos))
             .with_metrics(Arc::clone(&metrics))
             .with_schema_registry(Arc::clone(&schema_registry))
             .with_authenticator(authenticator)
             .with_authorizer(authorizer)
-            .with_schema_validation(enable_schema_validation),
-    );
+            .with_schema_validation(enable_schema_validation)
+            .with_sync_s3_on_acks_all(sync_s3_on_acks_all);
+    if let Some(ref cc) = cluster_coord {
+        engine_builder = engine_builder.with_cluster_coordinator(Arc::clone(cc));
+    }
+    let broker_engine = Arc::new(engine_builder);
 
     // 2. Start Kafka TCP Listener
     let kafka_addr: SocketAddr = format!("{}:{}", host, kafka_port).parse()?;
@@ -945,27 +1260,37 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
     info!("Kafka Wire Protocol TCP listener ready on {}", kafka_addr);
 
     let engine_for_tcp = Arc::clone(&broker_engine);
-    tokio::spawn(async move {
+    let mut tcp_shutdown = shutdown_rx.clone();
+    bg_handles.push(tokio::spawn(async move {
         loop {
-            match kafka_listener.accept().await {
-                Ok((stream, peer_addr)) => {
-                    if let Err(e) = stream.set_nodelay(true) {
-                        warn!("Failed to set TCP_NODELAY for {}: {}", peer_addr, e);
+            tokio::select! {
+                _ = tcp_shutdown.changed() => {
+                    if *tcp_shutdown.borrow() {
+                        break;
                     }
-                    let engine = Arc::clone(&engine_for_tcp);
-                    tokio::spawn(async move {
-                        if let Err(e) = engine.process_connection(stream).await {
-                            error!("Connection error from {}: {}", peer_addr, e);
-                        }
-                    });
                 }
-                Err(e) => {
-                    error!("Kafka TCP accept error: {}", e);
-                    break;
+                accepted = kafka_listener.accept() => {
+                    match accepted {
+                        Ok((stream, peer_addr)) => {
+                            if let Err(e) = stream.set_nodelay(true) {
+                                warn!("Failed to set TCP_NODELAY for {}: {}", peer_addr, e);
+                            }
+                            let engine = Arc::clone(&engine_for_tcp);
+                            tokio::spawn(async move {
+                                if let Err(e) = engine.process_connection(stream).await {
+                                    error!("Connection error from {}: {}", peer_addr, e);
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            error!("Kafka TCP accept error: {}", e);
+                            break;
+                        }
+                    }
                 }
             }
         }
-    });
+    }));
 
     // 2b. Start Kafka TLS/SSL Listener (Encrypted Wire-Protocol)
     if enable_ssl {
@@ -981,46 +1306,56 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
                     Ok(ssl_listener) => {
                         info!("Kafka Wire Protocol TLS/SSL listener ready on {}", ssl_addr);
                         let engine_for_ssl = Arc::clone(&broker_engine);
-                        tokio::spawn(async move {
+                        let mut ssl_shutdown = shutdown_rx.clone();
+                        bg_handles.push(tokio::spawn(async move {
                             loop {
-                                match ssl_listener.accept().await {
-                                    Ok((stream, peer_addr)) => {
-                                        if let Err(e) = stream.set_nodelay(true) {
-                                            warn!(
-                                                "Failed to set TCP_NODELAY for TLS peer {}: {}",
-                                                peer_addr, e
-                                            );
+                                tokio::select! {
+                                    _ = ssl_shutdown.changed() => {
+                                        if *ssl_shutdown.borrow() {
+                                            break;
                                         }
-                                        let engine = Arc::clone(&engine_for_ssl);
-                                        let acceptor = acceptor.clone();
-                                        tokio::spawn(async move {
-                                            match acceptor.accept(stream).await {
-                                                Ok(tls_stream) => {
-                                                    if let Err(e) =
-                                                        engine.process_connection(tls_stream).await
-                                                    {
-                                                        error!(
-                                                            "TLS connection error from {}: {}",
-                                                            peer_addr, e
-                                                        );
-                                                    }
-                                                }
-                                                Err(e) => {
-                                                    error!(
-                                                        "TLS handshake error from {}: {}",
+                                    }
+                                    accepted = ssl_listener.accept() => {
+                                        match accepted {
+                                            Ok((stream, peer_addr)) => {
+                                                if let Err(e) = stream.set_nodelay(true) {
+                                                    warn!(
+                                                        "Failed to set TCP_NODELAY for TLS peer {}: {}",
                                                         peer_addr, e
                                                     );
                                                 }
+                                                let engine = Arc::clone(&engine_for_ssl);
+                                                let acceptor = acceptor.clone();
+                                                tokio::spawn(async move {
+                                                    match acceptor.accept(stream).await {
+                                                        Ok(tls_stream) => {
+                                                            if let Err(e) =
+                                                                engine.process_connection(tls_stream).await
+                                                            {
+                                                                error!(
+                                                                    "TLS connection error from {}: {}",
+                                                                    peer_addr, e
+                                                                );
+                                                            }
+                                                        }
+                                                        Err(e) => {
+                                                            error!(
+                                                                "TLS handshake error from {}: {}",
+                                                                peer_addr, e
+                                                            );
+                                                        }
+                                                    }
+                                                });
                                             }
-                                        });
-                                    }
-                                    Err(e) => {
-                                        error!("Kafka SSL TCP accept error: {}", e);
-                                        break;
+                                            Err(e) => {
+                                                error!("Kafka SSL TCP accept error: {}", e);
+                                                break;
+                                            }
+                                        }
                                     }
                                 }
                             }
-                        });
+                        }));
                     }
                     Err(e) => {
                         error!("Failed to bind Kafka SSL listener on {}: {}", ssl_addr, e);
@@ -1064,6 +1399,7 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
         coordinator: Arc::clone(&coordinator),
         chaos,
         metrics: Arc::clone(&metrics),
+        cluster_coord: cluster_coord.clone(),
         start_time,
     };
     let mut app = create_admin_router(admin_state);
@@ -1088,9 +1424,31 @@ async fn run_server(opts: ServerOptions) -> Result<(), Box<dyn std::error::Error
         }
     }
 
-    // Final durable WAL flush & cluster metadata checkpoint on graceful shutdown
+    // Ordered graceful shutdown (C8):
+    // 1. Signal all acceptors & background loops to exit, and mark cluster coordinator shutting_down
+    //    so in-flight heartbeats cannot re-register this node after deregistration.
+    if let Some(ref cc) = cluster_coord {
+        cc.begin_shutdown();
+    }
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        for handle in bg_handles {
+            let _ = handle.await;
+        }
+    })
+    .await;
+
+    // 2. Final durable WAL flush & cluster deregistration / metadata checkpoint
     let _ = wal.flush();
-    if metadata_path.is_some() || s3_uploader_enabled {
+    if let Some(cc) = cluster_coord {
+        let cs = Arc::clone(&cluster_state);
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(e) = cc.deregister_gracefully(&cs) {
+                warn!("Graceful cluster deregistration failed on shutdown: {}", e);
+            }
+        })
+        .await;
+    } else if metadata_path.is_some() || s3_uploader_enabled {
         let snap = ClusterStateSnapshot::capture(&cluster_state, &coordinator);
         let final_path = metadata_path;
         let final_s3 = if s3_uploader_enabled {
