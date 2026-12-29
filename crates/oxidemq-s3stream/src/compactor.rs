@@ -108,15 +108,52 @@ impl StreamCompactor {
 
         // Encode merged object
         let merged_bytes = S3ObjectCodec::encode(&merged_blocks);
-        let compacted_key = format!(
-            "streams/{}/{:020}_{:020}.compacted.data",
-            stream.stream_id(),
-            min_offset,
-            max_offset
-        );
+        let my_epoch = stream.leader_epoch();
+        let compacted_key = if my_epoch > 0 {
+            format!(
+                "streams/{}/e{:08}_{:020}_{:020}.compacted.data",
+                stream.stream_id(),
+                my_epoch,
+                min_offset,
+                max_offset
+            )
+        } else {
+            format!(
+                "streams/{}/{:020}_{:020}.compacted.data",
+                stream.stream_id(),
+                min_offset,
+                max_offset
+            )
+        };
 
         let size_bytes = merged_bytes.len();
-        self.storage.put_object(&compacted_key, merged_bytes)?;
+        if my_epoch > 0 {
+            // S3-side epoch fence before uploading compacted object or deleting old objects!
+            stream.fence_or_advance_manifest(None, None)?;
+            match self
+                .storage
+                .put_object_if_none_match(&compacted_key, merged_bytes)?
+            {
+                crate::client::CasPutResult::Written { .. } => {}
+                crate::client::CasPutResult::PreconditionFailed => {
+                    return Err(oxidemq_core::error::OxideMqError::Storage(format!(
+                        "Refusing to overwrite existing compacted object '{}'",
+                        compacted_key
+                    )));
+                }
+            }
+            // Re-verify epoch fence & confirm compacted object watermark at S3 BEFORE deleting any source objects!
+            if let Err(e) = stream.fence_and_commit_manifest(
+                None,
+                Some(max_offset.saturating_add(1)),
+                Some(max_offset),
+            ) {
+                let _ = self.storage.delete_object(&compacted_key);
+                return Err(e);
+            }
+        } else {
+            self.storage.put_object(&compacted_key, merged_bytes)?;
+        }
 
         let compacted_meta = S3ObjectMeta {
             key: compacted_key,

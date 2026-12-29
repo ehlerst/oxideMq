@@ -6,6 +6,7 @@ use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use oxidemq_broker::chaos::{ChaosEngine, ChaosRule};
+use oxidemq_broker::cluster_coord::{ClusterCoordStatus, S3ClusterCoordinator};
 use oxidemq_broker::coordinator::GroupCoordinator;
 use oxidemq_broker::router::ClusterState;
 use oxidemq_broker::state::{ClusterStateSnapshot, PartitionSnapshot};
@@ -26,6 +27,7 @@ pub struct AppState {
     pub coordinator: Arc<GroupCoordinator>,
     pub chaos: Arc<ChaosEngine>,
     pub metrics: Arc<BrokerMetrics>,
+    pub cluster_coord: Option<Arc<S3ClusterCoordinator>>,
     pub start_time: Instant,
 }
 
@@ -118,6 +120,11 @@ pub struct LiveMetricsReport {
     pub s3_objects_expired_total: u64,
     pub s3_bytes_expired_total: u64,
     pub wal_segments_purged_total: u64,
+    pub cluster_cas_conflicts_total: u64,
+    pub cluster_failovers_total: u64,
+    pub cluster_brokers_alive: usize,
+    pub cluster_topology_epoch: u64,
+    pub cluster_owned_partitions: usize,
     pub log_cache: CacheMetricsView,
     pub block_cache: CacheMetricsView,
 }
@@ -128,12 +135,17 @@ pub fn create_admin_router(state: AppState) -> Router {
         .route("/ui", get(ui_handler))
         .route("/metrics", get(prometheus_metrics_handler))
         .route("/_oxidemq/health", get(health_handler))
+        .route("/_oxidemq/ready", get(health_handler))
         .route("/_oxidemq/version", get(version_handler))
         .route("/_oxidemq/status", get(status_handler))
         .route("/_oxidemq/metrics", get(metrics_handler))
         .route("/_oxidemq/state/dump", get(dump_state_handler))
         .route("/_oxidemq/state/reset", post(reset_state_handler))
         .route("/_oxidemq/state/load", post(load_state_handler))
+        .route(
+            "/_oxidemq/cluster/rebalance",
+            post(rebalance_cluster_handler),
+        )
         .route(
             "/_oxidemq/chaos/rules",
             get(list_chaos_handler).post(add_chaos_handler),
@@ -147,8 +159,13 @@ async fn ui_handler() -> Html<&'static str> {
     Html(UI_HTML)
 }
 
-async fn health_handler() -> &'static str {
-    "OK"
+async fn health_handler(State(state): State<AppState>) -> Response {
+    if let Some(ref cc) = state.cluster_coord {
+        if !cc.is_local_lease_valid() {
+            return (StatusCode::SERVICE_UNAVAILABLE, "LEASE_EXPIRED").into_response();
+        }
+    }
+    (StatusCode::OK, "OK").into_response()
 }
 
 async fn version_handler() -> &'static str {
@@ -280,6 +297,17 @@ fn collect_live_metrics(
         .iter()
         .fold(0u64, |acc, g| acc.saturating_add(g.total_lag));
 
+    let cluster_status = state.cluster_coord.as_ref().map(|cc| cc.status());
+    let (cluster_brokers_alive, cluster_topology_epoch, cluster_owned_partitions) =
+        match &cluster_status {
+            Some(cs) => (
+                cs.alive_brokers.len(),
+                cs.topology_epoch,
+                cs.owned_partitions,
+            ),
+            None => (1, 0, state.cluster_state.partition_count()),
+        };
+
     LiveMetricsReport {
         version: env!("CARGO_PKG_VERSION"),
         cluster_id: state.cluster_state.cluster_id().to_string(),
@@ -312,6 +340,11 @@ fn collect_live_metrics(
         s3_objects_expired_total: snap.s3_objects_expired_total,
         s3_bytes_expired_total: snap.s3_bytes_expired_total,
         wal_segments_purged_total: snap.wal_segments_purged_total,
+        cluster_cas_conflicts_total: snap.cluster_cas_conflicts_total,
+        cluster_failovers_total: snap.cluster_failovers_total,
+        cluster_brokers_alive,
+        cluster_topology_epoch,
+        cluster_owned_partitions,
         log_cache: CacheMetricsView {
             used_bytes: log_cache.current_size_bytes(),
             capacity_bytes: log_cache.max_size_bytes(),
@@ -634,6 +667,41 @@ fn render_prometheus_metrics(
         "counter",
         report.wal_segments_purged_total,
     );
+    push_prom_metric(
+        &mut out,
+        "oxidemq_cluster_brokers_alive",
+        "Number of currently live brokers registered in the cluster",
+        "gauge",
+        report.cluster_brokers_alive,
+    );
+    push_prom_metric(
+        &mut out,
+        "oxidemq_cluster_topology_epoch",
+        "Current monotonic S3-CAS cluster topology epoch",
+        "gauge",
+        report.cluster_topology_epoch,
+    );
+    push_prom_metric(
+        &mut out,
+        "oxidemq_cluster_owned_partitions",
+        "Number of partitions currently led by this broker node",
+        "gauge",
+        report.cluster_owned_partitions,
+    );
+    push_prom_metric(
+        &mut out,
+        "oxidemq_cluster_cas_conflicts_total",
+        "Total S3 conditional CAS retries encountered during cluster topology updates",
+        "counter",
+        report.cluster_cas_conflicts_total,
+    );
+    push_prom_metric(
+        &mut out,
+        "oxidemq_cluster_failovers_total",
+        "Total partition leadership failovers reconciled across the cluster",
+        "counter",
+        report.cluster_failovers_total,
+    );
 
     // Per-group consumer lag gauges
     if !groups.is_empty() {
@@ -708,10 +776,13 @@ async fn status_handler(State(state): State<AppState>) -> Json<Value> {
     let consumer_groups = build_consumer_group_views(&state.coordinator, &partitions);
     let chaos_rules = state.chaos.list_rules();
     let metrics = collect_live_metrics(&state, &consumer_groups, chaos_rules.len());
+    let cluster: Option<ClusterCoordStatus> = state.cluster_coord.as_ref().map(|cc| cc.status());
 
     Json(json!({
         "cluster_id": state.cluster_state.cluster_id(),
         "node_id": state.cluster_state.node_id(),
+        "controller_id": state.cluster_state.controller_id(),
+        "cluster": cluster,
         "topics_count": metrics.topics,
         "partitions": partitions,
         "consumer_groups": consumer_groups,
@@ -728,19 +799,73 @@ async fn dump_state_handler(State(state): State<AppState>) -> Json<ClusterStateS
     Json(snapshot)
 }
 
-async fn reset_state_handler(State(state): State<AppState>) -> impl IntoResponse {
+async fn reset_state_handler(State(state): State<AppState>) -> Response {
+    if state.cluster_coord.is_some() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "status": "error",
+                "message": "Local state reset is disabled in multi-broker S3-CAS cluster mode"
+            })),
+        )
+            .into_response();
+    }
     state.cluster_state.reset();
     state.coordinator.reset();
     Json(json!({ "status": "ok", "message": "Cluster state reset to clean initial state" }))
+        .into_response()
 }
 
 async fn load_state_handler(
     State(state): State<AppState>,
     Json(snapshot): Json<ClusterStateSnapshot>,
-) -> impl IntoResponse {
+) -> Response {
+    if state.cluster_coord.is_some() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "status": "error",
+                "message": "Local state load is disabled in multi-broker S3-CAS cluster mode"
+            })),
+        )
+            .into_response();
+    }
     match snapshot.apply(&state.cluster_state, &state.coordinator) {
-        Ok(_) => Json(json!({ "status": "ok", "message": "State restored successfully" })),
-        Err(e) => Json(json!({ "status": "error", "message": e.to_string() })),
+        Ok(_) => Json(json!({ "status": "ok", "message": "State restored successfully" }))
+            .into_response(),
+        Err(e) => Json(json!({ "status": "error", "message": e.to_string() })).into_response(),
+    }
+}
+
+async fn rebalance_cluster_handler(State(state): State<AppState>) -> Response {
+    let Some(ref cc) = state.cluster_coord else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "status": "error",
+                "message": "Cluster rebalance requires OXIDEMQ_CLUSTER_MODE=true"
+            })),
+        )
+            .into_response();
+    };
+    let cc = Arc::clone(cc);
+    let cs = Arc::clone(&state.cluster_state);
+    match tokio::task::spawn_blocking(move || cc.rebalance_partitions_cas(&cs)).await {
+        Ok(Ok(moved)) => Json(json!({
+            "status": "ok",
+            "moved_partitions": moved
+        }))
+        .into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "status": "error", "message": e.to_string() })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "status": "error", "message": e.to_string() })),
+        )
+            .into_response(),
     }
 }
 
@@ -820,6 +945,7 @@ mod tests {
             coordinator,
             chaos,
             metrics,
+            cluster_coord: None,
             start_time: Instant::now(),
         }
     }
@@ -1078,5 +1204,95 @@ mod tests {
             4
         );
         assert_eq!(status_body["metrics"]["s3_uploads_total"], 1);
+    }
+
+    #[tokio::test]
+    async fn test_cluster_mode_admin_safety_health_and_rebalance() {
+        let mut state = make_test_state();
+        let cc_cfg = oxidemq_broker::cluster_coord::ClusterCoordConfig::new(
+            1,
+            "test-cluster",
+            "127.0.0.1",
+            9092,
+        );
+        let cc = Arc::new(S3ClusterCoordinator::new(
+            cc_cfg,
+            Arc::clone(state.cluster_state.storage()),
+            Arc::clone(&state.metrics),
+        ));
+        state.cluster_coord = Some(Arc::clone(&cc));
+
+        let app = create_admin_router(state.clone());
+
+        // Before heartbeat (lease not valid): /_oxidemq/health and /_oxidemq/ready return 503
+        for uri in ["/_oxidemq/health", "/_oxidemq/ready"] {
+            let res = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+
+        // After heartbeat (lease valid): 200 OK
+        cc.heartbeat_and_sync(&state.cluster_state).unwrap();
+        for uri in ["/_oxidemq/health", "/_oxidemq/ready"] {
+            let res = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+
+        // Local state reset/load MUST return 409 Conflict in multi-broker cluster mode (M1)
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_oxidemq/state/reset")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+
+        let snap = ClusterStateSnapshot {
+            cluster_id: "test-cluster".into(),
+            node_id: 1,
+            next_stream_id: 100,
+            topics: vec![],
+            partitions: vec![],
+            consumer_groups: vec![],
+            timestamp_ms: 0,
+        };
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_oxidemq/state/load")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&snap).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+
+        // POST /_oxidemq/cluster/rebalance succeeds in cluster mode (M3)
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_oxidemq/cluster/rebalance")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
     }
 }

@@ -68,6 +68,7 @@ async fn test_broker_daemon_cold_start_and_rss() {
         coordinator,
         chaos: Arc::clone(&chaos),
         metrics: Arc::new(oxidemq_broker::BrokerMetrics::new()),
+        cluster_coord: None,
         start_time: start_instant,
     };
     let app = create_admin_router(admin_state);

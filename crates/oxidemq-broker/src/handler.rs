@@ -1,5 +1,6 @@
 use crate::acl::AclAuthorizer;
 use crate::chaos::{ChaosEngine, FaultTarget};
+use crate::cluster_coord::S3ClusterCoordinator;
 use crate::coordinator::GroupCoordinator;
 use crate::fetch_session::{FetchPartitionOutcome, FetchSessionCache, PreparedFetchSession};
 use crate::metrics::BrokerMetrics;
@@ -190,7 +191,9 @@ pub struct BrokerEngine {
     chaos: Arc<ChaosEngine>,
     metrics: Arc<BrokerMetrics>,
     fetch_sessions: Arc<FetchSessionCache>,
+    cluster_coord: Option<Arc<S3ClusterCoordinator>>,
     enable_schema_validation: bool,
+    sync_s3_on_acks_all: bool,
 }
 
 impl BrokerEngine {
@@ -205,8 +208,93 @@ impl BrokerEngine {
             chaos: Arc::new(ChaosEngine::new()),
             metrics: Arc::new(BrokerMetrics::new()),
             fetch_sessions: Arc::new(FetchSessionCache::new()),
+            cluster_coord: None,
             enable_schema_validation: false,
+            sync_s3_on_acks_all: false,
         }
+    }
+
+    pub fn with_cluster_coordinator(mut self, cluster_coord: Arc<S3ClusterCoordinator>) -> Self {
+        self.cluster_coord = Some(cluster_coord);
+        self
+    }
+
+    /// When enabled, `Produce` requests with `acks == -1` synchronously flush the
+    /// partition stream to shared S3 before acknowledging (zero-RPO durability mode).
+    pub fn with_sync_s3_on_acks_all(mut self, enabled: bool) -> Self {
+        self.sync_s3_on_acks_all = enabled;
+        self
+    }
+
+    pub fn cluster_coordinator(&self) -> Option<&Arc<S3ClusterCoordinator>> {
+        self.cluster_coord.as_ref()
+    }
+
+    /// Hot-path leader & lease fencing guard.
+    /// In single-node mode (`cluster_coord.is_none()`), returns `true` with zero locks.
+    /// In multi-broker mode, returns `true` iff this broker holds a valid monotonic S3 lease
+    /// AND is the authoritative leader for `(topic, partition)`.
+    #[inline]
+    #[optimize(speed)]
+    fn is_leader_with_valid_lease(&self, topic: &str, partition: i32) -> bool {
+        let Some(ref cc) = self.cluster_coord else {
+            return true;
+        };
+        cc.is_local_lease_valid() && self.cluster_state.is_partition_leader(topic, partition)
+    }
+
+    /// Coordinator fencing guard for Consumer Groups & Transactions.
+    /// In single-node mode, returns `true`. In multi-broker mode, requires both a valid
+    /// local S3 lease AND matching coordinator ownership for `key`.
+    #[inline]
+    #[optimize(speed)]
+    fn is_coordinator_with_valid_lease(&self, key: &str) -> bool {
+        let Some(ref cc) = self.cluster_coord else {
+            return true;
+        };
+        cc.is_local_lease_valid()
+            && self.cluster_state.coordinator_broker_for_key(key).0 == self.cluster_state.node_id()
+    }
+
+    fn hydrate_group_offsets_from_s3(&self, group_id: &str) {
+        let Some(ref cc) = self.cluster_coord else {
+            return;
+        };
+        // Explicit per-group hydration tracking prevents a partial `OffsetCommit` after
+        // failover from masking all other partitions' committed offsets in S3 (NEW-C5)!
+        if cc.is_group_hydrated(group_id) {
+            return;
+        }
+        if let Ok(opt) = cc.load_group_offsets(group_id) {
+            if let Some(doc) = opt {
+                for (tp_key, off) in doc.offsets {
+                    if let Some((topic, part_str)) = tp_key.rsplit_once(':') {
+                        if let Ok(p) = part_str.parse::<i32>() {
+                            self.coordinator.commit_offset(
+                                group_id,
+                                TopicPartition::new(topic, p),
+                                off,
+                            );
+                        }
+                    }
+                }
+            }
+            cc.mark_group_hydrated(group_id);
+        }
+    }
+
+    fn persist_group_offsets_to_s3(
+        &self,
+        group_id: &str,
+        updates: &std::collections::BTreeMap<String, i64>,
+    ) -> Result<()> {
+        let Some(ref cc) = self.cluster_coord else {
+            return Ok(());
+        };
+        if updates.is_empty() {
+            return Ok(());
+        }
+        cc.persist_group_offsets(group_id, updates)
     }
 
     pub fn fetch_sessions(&self) -> &Arc<FetchSessionCache> {
@@ -480,6 +568,20 @@ impl BrokerEngine {
             }
             ApiKey::Metadata => {
                 let req = MetadataRequest::decode(body, header.api_version)?;
+                if let Some(ref cc) = self.cluster_coord {
+                    // Always refresh read-only topology from S3 (already offloaded to spawn_blocking)
+                    // so failovers, CreatePartitions, and DeleteTopics are immediately visible (NEW-M2).
+                    let _ = cc.refresh_topology_readonly(&self.cluster_state);
+                    if req.allow_auto_topic_creation {
+                        if let Some(ref req_topics) = req.topics {
+                            for t in req_topics {
+                                if !self.cluster_state.has_topic(t) {
+                                    let _ = cc.ensure_topic_cas(&self.cluster_state, t);
+                                }
+                            }
+                        }
+                    }
+                }
                 let mut resp = self.cluster_state.build_metadata_for_request(
                     req.topics.as_deref(),
                     &req.topic_ids,
@@ -561,10 +663,40 @@ impl BrokerEngine {
                                 });
                                 continue;
                             }
+                            if !self.is_leader_with_valid_lease(&t.topic, p.partition) {
+                                prod_errors += 1;
+                                part_responses.push(PartitionProduceResponse {
+                                    partition: p.partition,
+                                    error_code: KafkaErrorCode::NotLeaderOrFollower,
+                                    base_offset: -1,
+                                    log_append_time_ms: -1,
+                                    log_start_offset: 0,
+                                });
+                                continue;
+                            }
                             let record_len = p.records.len() as u64;
-                            let partition = self
-                                .cluster_state
-                                .get_or_create_partition_by_name(&t.topic, p.partition);
+                            let partition = if self.cluster_coord.is_some() {
+                                match self
+                                    .cluster_state
+                                    .get_partition_by_name(&t.topic, p.partition)
+                                {
+                                    Some(part) => part,
+                                    None => {
+                                        prod_errors += 1;
+                                        part_responses.push(PartitionProduceResponse {
+                                            partition: p.partition,
+                                            error_code: KafkaErrorCode::NotLeaderOrFollower,
+                                            base_offset: -1,
+                                            log_append_time_ms: -1,
+                                            log_start_offset: 0,
+                                        });
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                self.cluster_state
+                                    .get_or_create_partition_by_name(&t.topic, p.partition)
+                            };
 
                             let (err, base_off, append_time, start_off) = if let Err(e) = &fault {
                                 error!(
@@ -577,14 +709,55 @@ impl BrokerEngine {
                             {
                                 match partition.append_records(p.records) {
                                     Ok((b_off, a_time)) => {
-                                        prod_batches += 1;
-                                        prod_bytes += record_len;
-                                        (
-                                            KafkaErrorCode::None,
-                                            b_off,
-                                            a_time,
-                                            partition.log_start_offset(),
-                                        )
+                                        if self.sync_s3_on_acks_all && req.acks == -1 {
+                                            match partition.stream.flush_to_s3(usize::MAX) {
+                                                Ok(Some((_key, uploaded_bytes))) => {
+                                                    self.metrics
+                                                        .record_s3_upload(uploaded_bytes as u64);
+                                                    prod_batches += 1;
+                                                    prod_bytes += record_len;
+                                                    (
+                                                        KafkaErrorCode::None,
+                                                        b_off,
+                                                        a_time,
+                                                        partition.log_start_offset(),
+                                                    )
+                                                }
+                                                Ok(None) => {
+                                                    prod_batches += 1;
+                                                    prod_bytes += record_len;
+                                                    (
+                                                        KafkaErrorCode::None,
+                                                        b_off,
+                                                        a_time,
+                                                        partition.log_start_offset(),
+                                                    )
+                                                }
+                                                Err(e) => {
+                                                    error!(
+                                                        "Sync S3 flush failed on acks=-1 Produce for {}-{}: {}",
+                                                        t.topic, p.partition, e
+                                                    );
+                                                    self.metrics.record_s3_upload_error();
+                                                    prod_errors += 1;
+                                                    let code = if e.to_string().contains("fenced") {
+                                                        KafkaErrorCode::NotLeaderOrFollower
+                                                    } else {
+                                                        KafkaErrorCode::UnknownServer
+                                                    };
+                                                    (code, -1, -1, 0)
+                                                }
+                                            }
+                                        } else {
+                                            prod_batches += 1;
+                                            prod_bytes += record_len;
+                                            (
+                                                KafkaErrorCode::None,
+                                                b_off,
+                                                a_time,
+                                                partition.log_start_offset(),
+                                            )
+                                        }
                                     }
                                     Err(e) => {
                                         error!(
@@ -620,14 +793,63 @@ impl BrokerEngine {
                                         } else {
                                             match partition.append_records(p.records) {
                                                 Ok((b_off, a_time)) => {
-                                                    prod_batches += 1;
-                                                    prod_bytes += record_len;
-                                                    (
-                                                        KafkaErrorCode::None,
-                                                        b_off,
-                                                        a_time,
-                                                        partition.log_start_offset(),
-                                                    )
+                                                    if self.sync_s3_on_acks_all && req.acks == -1 {
+                                                        match partition
+                                                            .stream
+                                                            .flush_to_s3(usize::MAX)
+                                                        {
+                                                            Ok(Some((_key, uploaded_bytes))) => {
+                                                                self.metrics.record_s3_upload(
+                                                                    uploaded_bytes as u64,
+                                                                );
+                                                                prod_batches += 1;
+                                                                prod_bytes += record_len;
+                                                                (
+                                                                    KafkaErrorCode::None,
+                                                                    b_off,
+                                                                    a_time,
+                                                                    partition.log_start_offset(),
+                                                                )
+                                                            }
+                                                            Ok(None) => {
+                                                                prod_batches += 1;
+                                                                prod_bytes += record_len;
+                                                                (
+                                                                    KafkaErrorCode::None,
+                                                                    b_off,
+                                                                    a_time,
+                                                                    partition.log_start_offset(),
+                                                                )
+                                                            }
+                                                            Err(e) => {
+                                                                error!(
+                                                                    "Sync S3 flush failed on acks=-1 Produce for {}-{}: {}",
+                                                                    t.topic, p.partition, e
+                                                                );
+                                                                self.metrics
+                                                                    .record_s3_upload_error();
+                                                                prod_errors += 1;
+                                                                let code = if e
+                                                                    .to_string()
+                                                                    .contains("fenced")
+                                                                {
+                                                                    KafkaErrorCode::NotLeaderOrFollower
+                                                                } else {
+                                                                    KafkaErrorCode::UnknownServer
+                                                                };
+                                                                (code, -1, -1, 0)
+                                                            }
+                                                        }
+                                                    } else {
+                                                        prod_batches += 1;
+                                                        prod_bytes += record_len;
+                                                        (
+                                                            KafkaErrorCode::None,
+                                                            b_off,
+                                                            a_time,
+                                                            partition.log_start_offset(),
+                                                        )
+                                                    }
                                                 }
                                                 Err(e) => {
                                                     error!(
@@ -697,15 +919,46 @@ impl BrokerEngine {
                             continue;
                         }
 
-                        // Resolve all partitions for this topic under a single read lock & hash lookup.
-                        let resolved_parts = self.cluster_state.resolve_topic_partitions_iter(
-                            &t.topic,
-                            t.partitions.iter().map(|p| p.partition),
-                        );
+                        // In multi-broker mode, verify lease & partition leadership before
+                        // resolving partitions so non-leader nodes never auto-create local streams.
+                        let is_multi = self.cluster_coord.is_some();
+                        let resolved_parts = if !is_multi {
+                            self.cluster_state
+                                .resolve_topic_partitions_iter(
+                                    &t.topic,
+                                    t.partitions.iter().map(|p| p.partition),
+                                )
+                                .into_iter()
+                                .map(Some)
+                                .collect::<Vec<_>>()
+                        } else {
+                            t.partitions
+                                .iter()
+                                .map(|p| {
+                                    if self.is_leader_with_valid_lease(&t.topic, p.partition) {
+                                        self.cluster_state
+                                            .get_partition_by_name(&t.topic, p.partition)
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                        };
 
-                        for (part_idx, (p, partition)) in
+                        for (part_idx, (p, maybe_partition)) in
                             t.partitions.into_iter().zip(resolved_parts).enumerate()
                         {
+                            let Some(partition) = maybe_partition else {
+                                prod_errors += 1;
+                                part_responses.push(PartitionProduceResponse {
+                                    partition: p.partition,
+                                    error_code: KafkaErrorCode::NotLeaderOrFollower,
+                                    base_offset: -1,
+                                    log_append_time_ms: -1,
+                                    log_start_offset: 0,
+                                });
+                                continue;
+                            };
                             if let Err(e) = &fault {
                                 error!(
                                     "Chaos fault injected on Produce for {}-{}: {}",
@@ -786,10 +1039,43 @@ impl BrokerEngine {
                     if !wal_entries.is_empty() {
                         match self.cluster_state.wal().append_batch(wal_entries) {
                             Ok(_) => {
-                                prod_batches += staged_caches.len() as u64;
-                                for (_, _, partition, base_off, patched) in staged_caches {
-                                    prod_bytes += patched.len() as u64;
+                                let sync_s3 = self.sync_s3_on_acks_all && req.acks == -1;
+                                for (topic_idx, part_idx, partition, base_off, patched) in
+                                    staged_caches
+                                {
+                                    let rec_len = patched.len() as u64;
                                     partition.stream.cache_record(base_off, patched);
+                                    if sync_s3 {
+                                        match partition.stream.flush_to_s3(usize::MAX) {
+                                            Ok(Some((_key, uploaded_bytes))) => {
+                                                self.metrics
+                                                    .record_s3_upload(uploaded_bytes as u64);
+                                            }
+                                            Ok(None) => {}
+                                            Err(e) => {
+                                                error!(
+                                                    "Sync S3 flush failed on acks=-1 Produce for {}: {}",
+                                                    partition.topic_partition, e
+                                                );
+                                                self.metrics.record_s3_upload_error();
+                                                prod_errors += 1;
+                                                let pr = &mut topic_responses[topic_idx].partitions
+                                                    [part_idx];
+                                                pr.error_code = if e.to_string().contains("fenced")
+                                                {
+                                                    KafkaErrorCode::NotLeaderOrFollower
+                                                } else {
+                                                    KafkaErrorCode::UnknownServer
+                                                };
+                                                pr.base_offset = -1;
+                                                pr.log_append_time_ms = -1;
+                                                pr.log_start_offset = 0;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    prod_batches += 1;
+                                    prod_bytes += rec_len;
                                 }
                             }
                             Err(e) => {
@@ -870,10 +1156,42 @@ impl BrokerEngine {
                             });
                             continue;
                         }
+                        if !self.is_leader_with_valid_lease(&t.topic, p.partition) {
+                            fetch_errors += 1;
+                            part_log_starts.push(-1);
+                            part_responses.push(FetchPartitionResponse {
+                                partition_index: p.partition,
+                                error_code: KafkaErrorCode::NotLeaderOrFollower,
+                                high_watermark: -1,
+                                last_stable_offset: -1,
+                                records: Bytes::new(),
+                            });
+                            continue;
+                        }
 
-                        let partition = self
-                            .cluster_state
-                            .get_or_create_partition_by_name(&t.topic, p.partition);
+                        let partition = if self.cluster_coord.is_some() {
+                            match self
+                                .cluster_state
+                                .get_partition_by_name(&t.topic, p.partition)
+                            {
+                                Some(part) => part,
+                                None => {
+                                    fetch_errors += 1;
+                                    part_log_starts.push(-1);
+                                    part_responses.push(FetchPartitionResponse {
+                                        partition_index: p.partition,
+                                        error_code: KafkaErrorCode::NotLeaderOrFollower,
+                                        high_watermark: -1,
+                                        last_stable_offset: -1,
+                                        records: Bytes::new(),
+                                    });
+                                    continue;
+                                }
+                            }
+                        } else {
+                            self.cluster_state
+                                .get_or_create_partition_by_name(&t.topic, p.partition)
+                        };
 
                         let (err, records_bytes) = if let Err(e) = &fault {
                             error!(
@@ -1064,13 +1382,21 @@ impl BrokerEngine {
                         _ => KafkaErrorCode::ClusterAuthorizationFailed,
                     };
                     (err, -1, String::new(), -1)
-                } else {
+                } else if self
+                    .cluster_coord
+                    .as_ref()
+                    .is_some_and(|cc| !cc.is_local_lease_valid())
+                {
                     (
-                        KafkaErrorCode::None,
-                        self.cluster_state.node_id(),
-                        self.cluster_state.host().to_string(),
-                        self.cluster_state.port(),
+                        KafkaErrorCode::CoordinatorNotAvailable,
+                        -1,
+                        String::new(),
+                        -1,
                     )
+                } else {
+                    let (cid, chost, cport) =
+                        self.cluster_state.coordinator_broker_for_key(&req.key);
+                    (KafkaErrorCode::None, cid, chost, cport)
                 };
 
                 let resp = FindCoordinatorResponse {
@@ -1107,22 +1433,53 @@ impl BrokerEngine {
                             });
                             continue;
                         }
+                        if !self.is_leader_with_valid_lease(&t.topic, p.partition) {
+                            part_responses.push(ListOffsetsPartitionResponse {
+                                partition: p.partition,
+                                error_code: KafkaErrorCode::NotLeaderOrFollower,
+                                timestamp: -1,
+                                offset: -1,
+                                leader_epoch: 0,
+                            });
+                            continue;
+                        }
 
-                        let partition = self
-                            .cluster_state
-                            .get_or_create_partition_by_name(&t.topic, p.partition);
+                        let partition = if self.cluster_coord.is_some() {
+                            match self
+                                .cluster_state
+                                .get_partition_by_name(&t.topic, p.partition)
+                            {
+                                Some(part) => part,
+                                None => {
+                                    part_responses.push(ListOffsetsPartitionResponse {
+                                        partition: p.partition,
+                                        error_code: KafkaErrorCode::NotLeaderOrFollower,
+                                        timestamp: -1,
+                                        offset: -1,
+                                        leader_epoch: 0,
+                                    });
+                                    continue;
+                                }
+                            }
+                        } else {
+                            self.cluster_state
+                                .get_or_create_partition_by_name(&t.topic, p.partition)
+                        };
                         let offset = if p.timestamp == -2 {
                             partition.log_start_offset()
                         } else {
                             partition.high_watermark()
                         };
+                        let leader_epoch = self
+                            .cluster_state
+                            .partition_leader_epoch(&t.topic, p.partition);
 
                         part_responses.push(ListOffsetsPartitionResponse {
                             partition: p.partition,
                             error_code: KafkaErrorCode::None,
                             timestamp: -1,
                             offset,
-                            leader_epoch: 0,
+                            leader_epoch,
                         });
                     }
                     topic_responses.push(ListOffsetsTopicResponse {
@@ -1146,32 +1503,76 @@ impl BrokerEngine {
                     &req.group_id,
                     AclOperation::Read,
                 );
+                let is_coord = self.is_coordinator_with_valid_lease(&req.group_id);
                 let mut topic_responses = Vec::with_capacity(req.topics.len());
 
-                for t in req.topics {
-                    let mut part_responses = Vec::with_capacity(t.partitions.len());
-                    for p in t.partitions {
-                        if !is_authorized {
-                            part_responses.push(OffsetCommitPartitionResponse {
+                if !is_authorized || !is_coord {
+                    let err_code = if !is_authorized {
+                        KafkaErrorCode::GroupAuthorizationFailed
+                    } else {
+                        KafkaErrorCode::NotCoordinator
+                    };
+                    for t in req.topics {
+                        let part_responses = t
+                            .partitions
+                            .into_iter()
+                            .map(|p| OffsetCommitPartitionResponse {
                                 partition: p.partition,
-                                error_code: KafkaErrorCode::GroupAuthorizationFailed,
-                            });
-                            continue;
-                        }
-
-                        let tp = TopicPartition::new(&t.topic, p.partition);
-                        self.coordinator
-                            .commit_offset(&req.group_id, tp, p.committed_offset);
-
-                        part_responses.push(OffsetCommitPartitionResponse {
-                            partition: p.partition,
-                            error_code: KafkaErrorCode::None,
+                                error_code: err_code,
+                            })
+                            .collect();
+                        topic_responses.push(OffsetCommitTopicResponse {
+                            topic: t.topic,
+                            partitions: part_responses,
                         });
                     }
-                    topic_responses.push(OffsetCommitTopicResponse {
-                        topic: t.topic,
-                        partitions: part_responses,
-                    });
+                } else {
+                    // Hydrate existing S3 offsets before committing so local group state stays
+                    // complete even if a partial commit arrives before OffsetFetch (NEW-C5).
+                    self.hydrate_group_offsets_from_s3(&req.group_id);
+                    // Persist committed offsets to S3 via CAS BEFORE updating local memory
+                    // so failed S3 durability never silently acknowledges lost offsets.
+                    let mut updates = std::collections::BTreeMap::new();
+                    for t in &req.topics {
+                        for p in &t.partitions {
+                            updates
+                                .insert(format!("{}:{}", t.topic, p.partition), p.committed_offset);
+                        }
+                    }
+                    let s3_ok = match self.persist_group_offsets_to_s3(&req.group_id, &updates) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            error!(
+                                "Failed to durably persist committed offsets for group '{}' to S3: {}",
+                                req.group_id, e
+                            );
+                            false
+                        }
+                    };
+                    for t in req.topics {
+                        let mut part_responses = Vec::with_capacity(t.partitions.len());
+                        for p in t.partitions {
+                            if !s3_ok {
+                                part_responses.push(OffsetCommitPartitionResponse {
+                                    partition: p.partition,
+                                    error_code: KafkaErrorCode::CoordinatorNotAvailable,
+                                });
+                                continue;
+                            }
+                            let tp = TopicPartition::new(&t.topic, p.partition);
+                            self.coordinator
+                                .commit_offset(&req.group_id, tp, p.committed_offset);
+
+                            part_responses.push(OffsetCommitPartitionResponse {
+                                partition: p.partition,
+                                error_code: KafkaErrorCode::None,
+                            });
+                        }
+                        topic_responses.push(OffsetCommitTopicResponse {
+                            topic: t.topic,
+                            partitions: part_responses,
+                        });
+                    }
                 }
 
                 let resp = OffsetCommitResponse {
@@ -1196,7 +1597,15 @@ impl BrokerEngine {
                         error_code: KafkaErrorCode::GroupAuthorizationFailed,
                     };
                     resp.encode(out, header.api_version);
+                } else if !self.is_coordinator_with_valid_lease(&req.group_id) {
+                    let resp = OffsetFetchResponse {
+                        throttle_time_ms: 0,
+                        topics: Vec::new(),
+                        error_code: KafkaErrorCode::NotCoordinator,
+                    };
+                    resp.encode(out, header.api_version);
                 } else {
+                    self.hydrate_group_offsets_from_s3(&req.group_id);
                     let mut topic_responses = Vec::new();
 
                     if let Some(topics) = req.topics {
@@ -1266,6 +1675,16 @@ impl BrokerEngine {
                         member_id: req.member_id,
                         members: Vec::new(),
                     }
+                } else if !self.is_coordinator_with_valid_lease(&req.group_id) {
+                    JoinGroupResponse {
+                        throttle_time_ms: 0,
+                        error_code: KafkaErrorCode::NotCoordinator,
+                        generation_id: -1,
+                        protocol_name: String::new(),
+                        leader: String::new(),
+                        member_id: req.member_id,
+                        members: Vec::new(),
+                    }
                 } else {
                     let client_id = header.client_id.as_deref().unwrap_or("");
                     self.coordinator.join_group_sync(
@@ -1292,6 +1711,12 @@ impl BrokerEngine {
                         error_code: KafkaErrorCode::GroupAuthorizationFailed,
                         assignment: Bytes::new(),
                     }
+                } else if !self.is_coordinator_with_valid_lease(&req.group_id) {
+                    SyncGroupResponse {
+                        throttle_time_ms: 0,
+                        error_code: KafkaErrorCode::NotCoordinator,
+                        assignment: Bytes::new(),
+                    }
                 } else {
                     self.coordinator.sync_group_sync(&req)
                 };
@@ -1308,6 +1733,8 @@ impl BrokerEngine {
                 );
                 let err = if !is_authorized {
                     KafkaErrorCode::GroupAuthorizationFailed
+                } else if !self.is_coordinator_with_valid_lease(&req.group_id) {
+                    KafkaErrorCode::NotCoordinator
                 } else {
                     self.coordinator.handle_heartbeat(
                         &req.group_id,
@@ -1330,19 +1757,25 @@ impl BrokerEngine {
                     &req.group_id,
                     AclOperation::Read,
                 );
-                let resp = if !is_authorized {
+                let resp = if !is_authorized || !self.is_coordinator_with_valid_lease(&req.group_id)
+                {
+                    let err_code = if !is_authorized {
+                        KafkaErrorCode::GroupAuthorizationFailed
+                    } else {
+                        KafkaErrorCode::NotCoordinator
+                    };
                     let members = req
                         .members
                         .into_iter()
                         .map(|m| LeaveGroupMemberResponse {
                             member_id: m.member_id,
                             group_instance_id: m.group_instance_id,
-                            error_code: KafkaErrorCode::GroupAuthorizationFailed,
+                            error_code: err_code,
                         })
                         .collect();
                     LeaveGroupResponse {
                         throttle_time_ms: 0,
-                        error_code: KafkaErrorCode::GroupAuthorizationFailed,
+                        error_code: err_code,
                         members,
                     }
                 } else if header.api_version >= 3 {
@@ -1379,9 +1812,18 @@ impl BrokerEngine {
                 } else {
                     true
                 };
+                let is_coord = match &req.transactional_id {
+                    Some(tid) => self.is_coordinator_with_valid_lease(tid),
+                    None => self
+                        .cluster_coord
+                        .as_ref()
+                        .is_none_or(|cc| cc.is_local_lease_valid()),
+                };
 
                 let (error_code, producer_id, producer_epoch) = if !is_authorized {
                     (KafkaErrorCode::TransactionalIdAuthorizationFailed, -1, -1)
+                } else if !is_coord {
+                    (KafkaErrorCode::NotCoordinator, -1, -1)
                 } else {
                     match self.txn_coordinator.init_producer_id(
                         req.transactional_id.as_deref(),
@@ -1412,6 +1854,8 @@ impl BrokerEngine {
 
                 let overall_err = if !is_authorized {
                     KafkaErrorCode::TransactionalIdAuthorizationFailed
+                } else if !self.is_coordinator_with_valid_lease(&req.transactional_id) {
+                    KafkaErrorCode::NotCoordinator
                 } else {
                     let mut all_tps = Vec::new();
                     for t in &req.topics {
@@ -1464,6 +1908,8 @@ impl BrokerEngine {
 
                 let error_code = if !is_authorized {
                     KafkaErrorCode::TransactionalIdAuthorizationFailed
+                } else if !self.is_coordinator_with_valid_lease(&req.transactional_id) {
+                    KafkaErrorCode::NotCoordinator
                 } else {
                     match self.txn_coordinator.add_offsets_to_txn(
                         &req.transactional_id,
@@ -1493,6 +1939,8 @@ impl BrokerEngine {
 
                 let error_code = if !is_authorized {
                     KafkaErrorCode::TransactionalIdAuthorizationFailed
+                } else if !self.is_coordinator_with_valid_lease(&req.transactional_id) {
+                    KafkaErrorCode::NotCoordinator
                 } else {
                     match self.txn_coordinator.end_txn(
                         &req.transactional_id,
@@ -1672,12 +2120,24 @@ impl BrokerEngine {
                             t.num_partitions
                         };
 
-                        match self.cluster_state.create_topic(
-                            &t.name,
-                            parts,
-                            t.replication_factor,
-                            configs_map,
-                        ) {
+                        let create_res = if let Some(ref cc) = self.cluster_coord {
+                            cc.create_topic_cas(
+                                &self.cluster_state,
+                                &t.name,
+                                parts,
+                                t.replication_factor,
+                                configs_map,
+                            )
+                            .map(|_| ())
+                        } else {
+                            self.cluster_state.create_topic(
+                                &t.name,
+                                parts,
+                                t.replication_factor,
+                                configs_map,
+                            )
+                        };
+                        match create_res {
                             Ok(()) => {
                                 results.push(CreatableTopicResult {
                                     name: t.name,
@@ -1740,7 +2200,13 @@ impl BrokerEngine {
                         continue;
                     }
 
-                    match self.cluster_state.delete_topic(&topic_name) {
+                    let del_res = if let Some(ref cc) = self.cluster_coord {
+                        cc.delete_topic_cas(&self.cluster_state, &topic_name)
+                            .map(|_| ())
+                    } else {
+                        self.cluster_state.delete_topic(&topic_name)
+                    };
+                    match del_res {
                         Ok(()) => {
                             results.push(DeletableTopicResult {
                                 name: topic_name,
@@ -1764,6 +2230,13 @@ impl BrokerEngine {
             }
             ApiKey::DescribeConfigs => {
                 let req = DescribeConfigsRequest::decode(body, header.api_version)?;
+                if let Some(ref cc) = self.cluster_coord {
+                    if req.resources.iter().any(|r| r.resource_type == 2) {
+                        // Refresh read-only topology so AlterConfigs on another broker is
+                        // immediately visible on DescribeConfigs (NEW-M2).
+                        let _ = cc.refresh_topology_readonly(&self.cluster_state);
+                    }
+                }
                 let mut results = Vec::with_capacity(req.resources.len());
 
                 for res in req.resources {
@@ -1811,10 +2284,18 @@ impl BrokerEngine {
                     match res.resource_type {
                         2 => {
                             let keys_ref = res.configuration_keys.as_deref();
-                            match self
+                            let mut desc_res = self
                                 .cluster_state
-                                .describe_topic_configs(&res.resource_name, keys_ref)
-                            {
+                                .describe_topic_configs(&res.resource_name, keys_ref);
+                            if desc_res == Err(KafkaErrorCode::UnknownTopicOrPartition) {
+                                if let Some(ref cc) = self.cluster_coord {
+                                    let _ = cc.refresh_topology_readonly(&self.cluster_state);
+                                    desc_res = self
+                                        .cluster_state
+                                        .describe_topic_configs(&res.resource_name, keys_ref);
+                                }
+                            }
+                            match desc_res {
                                 Ok(configs) => {
                                     results.push(DescribeConfigsResult {
                                         error_code: KafkaErrorCode::None,
@@ -1914,27 +2395,45 @@ impl BrokerEngine {
 
                     match res.resource_type {
                         2 => {
-                            if !self.cluster_state.has_topic(&res.resource_name) {
-                                responses.push(AlterConfigsResourceResponse {
-                                    error_code: KafkaErrorCode::UnknownTopicOrPartition,
-                                    error_message: Some("Topic does not exist".into()),
-                                    resource_type: res.resource_type,
-                                    resource_name: res.resource_name,
-                                });
-                            } else if req.validate_only {
-                                responses.push(AlterConfigsResourceResponse {
-                                    error_code: KafkaErrorCode::None,
-                                    error_message: None,
-                                    resource_type: res.resource_type,
-                                    resource_name: res.resource_name,
-                                });
+                            if req.validate_only {
+                                if !self.cluster_state.has_topic(&res.resource_name) {
+                                    if let Some(ref cc) = self.cluster_coord {
+                                        let _ = cc.refresh_topology_readonly(&self.cluster_state);
+                                    }
+                                }
+                                if !self.cluster_state.has_topic(&res.resource_name) {
+                                    responses.push(AlterConfigsResourceResponse {
+                                        error_code: KafkaErrorCode::UnknownTopicOrPartition,
+                                        error_message: Some("Topic does not exist".into()),
+                                        resource_type: res.resource_type,
+                                        resource_name: res.resource_name,
+                                    });
+                                } else {
+                                    responses.push(AlterConfigsResourceResponse {
+                                        error_code: KafkaErrorCode::None,
+                                        error_message: None,
+                                        resource_type: res.resource_type,
+                                        resource_name: res.resource_name,
+                                    });
+                                }
                             } else {
                                 let configs_to_update: Vec<(String, Option<String>)> =
                                     res.configs.into_iter().map(|c| (c.name, c.value)).collect();
-                                match self
-                                    .cluster_state
-                                    .update_topic_configs(&res.resource_name, &configs_to_update)
-                                {
+                                let alter_res = if let Some(ref cc) = self.cluster_coord {
+                                    // Linearizable S3-CAS path validates topic existence directly against S3.
+                                    cc.alter_topic_configs_cas(
+                                        &self.cluster_state,
+                                        &res.resource_name,
+                                        &configs_to_update,
+                                    )
+                                    .map(|_| ())
+                                } else {
+                                    self.cluster_state.update_topic_configs(
+                                        &res.resource_name,
+                                        &configs_to_update,
+                                    )
+                                };
+                                match alter_res {
                                     Ok(()) => {
                                         responses.push(AlterConfigsResourceResponse {
                                             error_code: KafkaErrorCode::None,
@@ -1944,11 +2443,15 @@ impl BrokerEngine {
                                         });
                                     }
                                     Err(code) => {
+                                        let msg = if code == KafkaErrorCode::UnknownTopicOrPartition
+                                        {
+                                            "Topic does not exist"
+                                        } else {
+                                            "Failed to update topic configs"
+                                        };
                                         responses.push(AlterConfigsResourceResponse {
                                             error_code: code,
-                                            error_message: Some(
-                                                "Failed to update topic configs".into(),
-                                            ),
+                                            error_message: Some(msg.into()),
                                             resource_type: res.resource_type,
                                             resource_name: res.resource_name,
                                         });
@@ -2035,9 +2538,7 @@ impl BrokerEngine {
                         AclOperation::Describe,
                     );
 
-                    if is_authorized {
-                        groups_to_query.push(gid);
-                    } else {
+                    if !is_authorized {
                         results.push(oxidemq_protocol::DescribedGroup {
                             error_code: KafkaErrorCode::GroupAuthorizationFailed,
                             group_id: gid,
@@ -2046,6 +2547,17 @@ impl BrokerEngine {
                             protocol_data: String::new(),
                             members: Vec::new(),
                         });
+                    } else if !self.is_coordinator_with_valid_lease(&gid) {
+                        results.push(oxidemq_protocol::DescribedGroup {
+                            error_code: KafkaErrorCode::NotCoordinator,
+                            group_id: gid,
+                            group_state: String::new(),
+                            protocol_type: String::new(),
+                            protocol_data: String::new(),
+                            members: Vec::new(),
+                        });
+                    } else {
+                        groups_to_query.push(gid);
                     }
                 }
 
@@ -2078,18 +2590,30 @@ impl BrokerEngine {
                         AclOperation::Delete,
                     );
 
-                    if is_authorized {
-                        groups_to_delete.push(gid);
-                    } else {
+                    if !is_authorized {
                         results.push(DeletableGroupResult {
                             group_id: gid,
                             error_code: KafkaErrorCode::GroupAuthorizationFailed,
                         });
+                    } else if !self.is_coordinator_with_valid_lease(&gid) {
+                        results.push(DeletableGroupResult {
+                            group_id: gid,
+                            error_code: KafkaErrorCode::NotCoordinator,
+                        });
+                    } else {
+                        // Hydrate from S3 first so a dormant group with offsets in S3 is known.
+                        self.hydrate_group_offsets_from_s3(&gid);
+                        groups_to_delete.push(gid);
                     }
                 }
 
                 let del_results = self.coordinator.delete_groups(&groups_to_delete);
                 for (group_id, error_code) in del_results {
+                    if error_code == KafkaErrorCode::None {
+                        if let Some(ref cc) = self.cluster_coord {
+                            let _ = cc.delete_group_offsets(&group_id);
+                        }
+                    }
                     results.push(DeletableGroupResult {
                         group_id,
                         error_code,
@@ -2128,6 +2652,14 @@ impl BrokerEngine {
                                 partition_index: p.partition_index,
                                 low_watermark: -1,
                                 error_code: KafkaErrorCode::TopicAuthorizationFailed,
+                            });
+                            continue;
+                        }
+                        if !self.is_leader_with_valid_lease(&t.name, p.partition_index) {
+                            part_results.push(DeleteRecordsPartitionResult {
+                                partition_index: p.partition_index,
+                                low_watermark: -1,
+                                error_code: KafkaErrorCode::NotLeaderOrFollower,
                             });
                             continue;
                         }
@@ -2193,12 +2725,46 @@ impl BrokerEngine {
                         continue;
                     }
 
-                    match self.cluster_state.create_partitions(
-                        &t.name,
-                        t.count,
-                        t.assignments.as_deref(),
-                        req.validate_only,
-                    ) {
+                    let cp_res = if let Some(ref cc) = self.cluster_coord {
+                        if req.validate_only {
+                            let _ = cc.refresh_topology_readonly(&self.cluster_state);
+                            self.cluster_state.create_partitions(
+                                &t.name,
+                                t.count,
+                                t.assignments.as_deref(),
+                                true,
+                            )
+                        } else {
+                            if let Some(assigns) = t.assignments.as_deref() {
+                                let _ = cc.refresh_topology_readonly(&self.cluster_state);
+                                if let Err(code) = self.cluster_state.create_partitions(
+                                    &t.name,
+                                    t.count,
+                                    Some(assigns),
+                                    true,
+                                ) {
+                                    results.push(CreatePartitionsTopicResult {
+                                        name: t.name,
+                                        error_code: code,
+                                        error_message: Some(
+                                            "Invalid partition replica assignments".into(),
+                                        ),
+                                    });
+                                    continue;
+                                }
+                            }
+                            cc.create_partitions_cas(&self.cluster_state, &t.name, t.count)
+                                .map(|_| ())
+                        }
+                    } else {
+                        self.cluster_state.create_partitions(
+                            &t.name,
+                            t.count,
+                            t.assignments.as_deref(),
+                            req.validate_only,
+                        )
+                    };
+                    match cp_res {
                         Ok(()) => {
                             results.push(CreatePartitionsTopicResult {
                                 name: t.name,
@@ -2246,6 +2812,20 @@ impl BrokerEngine {
                         throttle_time_ms: 0,
                         error_code: KafkaErrorCode::GroupAuthorizationFailed,
                         error_message: Some("Group authorization failed".into()),
+                        member_id: if req.member_id.is_empty() {
+                            None
+                        } else {
+                            Some(req.member_id)
+                        },
+                        member_epoch: req.member_epoch,
+                        heartbeat_interval_ms: 1_000,
+                        assignment: None,
+                    }
+                } else if !self.is_coordinator_with_valid_lease(&req.group_id) {
+                    ConsumerGroupHeartbeatResponse {
+                        throttle_time_ms: 0,
+                        error_code: KafkaErrorCode::NotCoordinator,
+                        error_message: Some("Broker is not the coordinator for this group".into()),
                         member_id: if req.member_id.is_empty() {
                             None
                         } else {
@@ -2436,10 +3016,48 @@ impl BrokerEngine {
                     });
                     continue;
                 }
+                if !self.is_leader_with_valid_lease(&t.topic, p.partition) {
+                    fetch_errors += 1;
+                    parts_out.push(ResolvedPartition {
+                        partition_index: p.partition,
+                        error_code: KafkaErrorCode::NotLeaderOrFollower,
+                        high_watermark: -1,
+                        last_stable_offset: -1,
+                        log_start_offset: -1,
+                        batches: Vec::new(),
+                        fetch_offset: p.fetch_offset,
+                        part_budget: 0,
+                        partition: None,
+                    });
+                    continue;
+                }
 
-                let partition = self
-                    .cluster_state
-                    .get_or_create_partition_by_name(&t.topic, p.partition);
+                let partition = if self.cluster_coord.is_some() {
+                    match self
+                        .cluster_state
+                        .get_partition_by_name(&t.topic, p.partition)
+                    {
+                        Some(part) => part,
+                        None => {
+                            fetch_errors += 1;
+                            parts_out.push(ResolvedPartition {
+                                partition_index: p.partition,
+                                error_code: KafkaErrorCode::NotLeaderOrFollower,
+                                high_watermark: -1,
+                                last_stable_offset: -1,
+                                log_start_offset: -1,
+                                batches: Vec::new(),
+                                fetch_offset: p.fetch_offset,
+                                part_budget: 0,
+                                partition: None,
+                            });
+                            continue;
+                        }
+                    }
+                } else {
+                    self.cluster_state
+                        .get_or_create_partition_by_name(&t.topic, p.partition)
+                };
 
                 if let Err(e) = &fault {
                     error!(
@@ -2633,6 +3251,26 @@ impl BrokerEngine {
                     tokio::time::Instant::now() + std::time::Duration::from_millis(max_wait_ms);
 
                 while accumulated_bytes < min_bytes {
+                    // Fail fast if this broker lost leadership or lease expired while waiting (H1).
+                    let mut demoted_any = false;
+                    for &(t_idx, p_idx, _, _) in &wait_targets {
+                        let topic_name = resolved_topics[t_idx].topic.as_str();
+                        let part_id = resolved_topics[t_idx].partitions[p_idx].partition_index;
+                        if !self.is_leader_with_valid_lease(topic_name, part_id) {
+                            let rp = &mut resolved_topics[t_idx].partitions[p_idx];
+                            rp.error_code = KafkaErrorCode::NotLeaderOrFollower;
+                            rp.high_watermark = -1;
+                            rp.last_stable_offset = -1;
+                            rp.log_start_offset = -1;
+                            rp.batches.clear();
+                            fetch_errors += 1;
+                            demoted_any = true;
+                        }
+                    }
+                    if demoted_any {
+                        break;
+                    }
+
                     let has_immediate = wait_targets
                         .iter()
                         .any(|(_, _, part, seen_hw)| part.cached_high_watermark() > *seen_hw);
@@ -2648,14 +3286,31 @@ impl BrokerEngine {
                             f.as_mut().enable();
                         }
 
-                        // Dekker re-check after enabling all Notified waiters (zero lost wakeups).
-                        let woke_during_register = wait_targets
-                            .iter()
-                            .any(|(_, _, part, seen_hw)| part.cached_high_watermark() > *seen_hw);
+                        // Dekker re-check after enabling all Notified waiters (zero lost wakeups
+                        // for both newly appended records AND leadership demotion!).
+                        let woke_during_register =
+                            wait_targets.iter().any(|(t_idx, p_idx, part, seen_hw)| {
+                                part.cached_high_watermark() > *seen_hw
+                                    || !self.is_leader_with_valid_lease(
+                                        &resolved_topics[*t_idx].topic,
+                                        resolved_topics[*t_idx].partitions[*p_idx].partition_index,
+                                    )
+                            });
 
+                        let mut timed_out = false;
                         if !woke_during_register {
+                            // Bound long-poll wait by local S3 lease expiry so an S3 network
+                            // partition immediately surfaces NotLeaderOrFollower instead of
+                            // sleeping up to 30s and returning ErrorCode::None (NEW-H4)!
+                            let wait_deadline = match &self.cluster_coord {
+                                Some(cc) => match cc.local_lease_remaining() {
+                                    Some(rem) => deadline.min(tokio::time::Instant::now() + rem),
+                                    None => tokio::time::Instant::now(),
+                                },
+                                None => deadline,
+                            };
                             let wait_res = tokio::time::timeout_at(
-                                deadline,
+                                wait_deadline,
                                 std::future::poll_fn(|cx| {
                                     use std::future::Future;
                                     for f in &mut futures {
@@ -2669,8 +3324,48 @@ impl BrokerEngine {
                             .await;
 
                             if wait_res.is_err() {
-                                break;
+                                timed_out = true;
                             }
+                        }
+
+                        // Re-check leadership & lease BEFORE breaking on timeout!
+                        let mut demoted_after_wake = false;
+                        for &(t_idx, p_idx, _, _) in &wait_targets {
+                            let topic_name = resolved_topics[t_idx].topic.as_str();
+                            let part_id = resolved_topics[t_idx].partitions[p_idx].partition_index;
+                            if !self.is_leader_with_valid_lease(topic_name, part_id) {
+                                let rp = &mut resolved_topics[t_idx].partitions[p_idx];
+                                rp.error_code = KafkaErrorCode::NotLeaderOrFollower;
+                                rp.high_watermark = -1;
+                                rp.last_stable_offset = -1;
+                                rp.log_start_offset = -1;
+                                rp.batches.clear();
+                                fetch_errors += 1;
+                                demoted_after_wake = true;
+                            }
+                        }
+                        if demoted_after_wake || timed_out {
+                            break;
+                        }
+                    } else {
+                        // Re-check leadership immediately on fast wakeup before reading records.
+                        let mut demoted_after_wake = false;
+                        for &(t_idx, p_idx, _, _) in &wait_targets {
+                            let topic_name = resolved_topics[t_idx].topic.as_str();
+                            let part_id = resolved_topics[t_idx].partitions[p_idx].partition_index;
+                            if !self.is_leader_with_valid_lease(topic_name, part_id) {
+                                let rp = &mut resolved_topics[t_idx].partitions[p_idx];
+                                rp.error_code = KafkaErrorCode::NotLeaderOrFollower;
+                                rp.high_watermark = -1;
+                                rp.last_stable_offset = -1;
+                                rp.log_start_offset = -1;
+                                rp.batches.clear();
+                                fetch_errors += 1;
+                                demoted_after_wake = true;
+                            }
+                        }
+                        if demoted_after_wake {
+                            break;
                         }
                     }
 
@@ -2908,11 +3603,30 @@ impl BrokerEngine {
                         member_id: req.member_id,
                         members: Vec::new(),
                     }
+                } else if !self.is_coordinator_with_valid_lease(&req.group_id) {
+                    JoinGroupResponse {
+                        throttle_time_ms: 0,
+                        error_code: KafkaErrorCode::NotCoordinator,
+                        generation_id: -1,
+                        protocol_name: String::new(),
+                        leader: String::new(),
+                        member_id: req.member_id,
+                        members: Vec::new(),
+                    }
                 } else {
                     let client_id = header.client_id.as_deref().unwrap_or("");
-                    self.coordinator
+                    let mut jresp = self
+                        .coordinator
                         .join_group_async(&req, header.api_version, client_id, client_host)
-                        .await
+                        .await;
+                    // If the group was evicted mid-rebalance due to broker membership change,
+                    // surface retriable NotCoordinator instead of fatal InvalidGroupId (NEW-H5).
+                    if jresp.error_code == KafkaErrorCode::InvalidGroupId
+                        && !self.is_coordinator_with_valid_lease(&req.group_id)
+                    {
+                        jresp.error_code = KafkaErrorCode::NotCoordinator;
+                    }
+                    jresp
                 };
                 resp.encode(out, header.api_version);
             }
@@ -2931,8 +3645,20 @@ impl BrokerEngine {
                         error_code: KafkaErrorCode::GroupAuthorizationFailed,
                         assignment: Bytes::new(),
                     }
+                } else if !self.is_coordinator_with_valid_lease(&req.group_id) {
+                    SyncGroupResponse {
+                        throttle_time_ms: 0,
+                        error_code: KafkaErrorCode::NotCoordinator,
+                        assignment: Bytes::new(),
+                    }
                 } else {
-                    self.coordinator.sync_group_async(&req).await
+                    let mut sresp = self.coordinator.sync_group_async(&req).await;
+                    if sresp.error_code == KafkaErrorCode::InvalidGroupId
+                        && !self.is_coordinator_with_valid_lease(&req.group_id)
+                    {
+                        sresp.error_code = KafkaErrorCode::NotCoordinator;
+                    }
+                    sresp
                 };
                 resp.encode(out, header.api_version);
             }
@@ -3020,9 +3746,36 @@ impl BrokerEngine {
                     return Err(e);
                 }
             } else {
+                let needs_blocking_s3 = (self.cluster_coord.is_some()
+                    && matches!(api_key_raw, 3 | 8 | 9 | 19 | 20 | 21 | 32 | 33 | 37 | 42))
+                    || (api_key_raw == 0 && self.sync_s3_on_acks_all);
+
                 let res = if matches!(api_key_raw, 11 | 14) {
                     self.handle_group_coord_frame_async(&mut session, frame, &mut write_buf)
                         .await
+                } else if needs_blocking_s3 {
+                    // Offload S3-CAS / sync-S3 RPCs to Tokio's blocking pool so worker threads
+                    // never stall on synchronous S3 HTTP calls or CAS backoff sleep (C5).
+                    let engine = self.clone();
+                    let mut moved_session =
+                        std::mem::replace(&mut session, ConnectionAuthState::Unauthenticated);
+                    let mut moved_buf = std::mem::take(&mut write_buf);
+                    let (returned_session, returned_buf, res) =
+                        tokio::task::spawn_blocking(move || {
+                            let r = engine.handle_connection_frame_into(
+                                &mut moved_session,
+                                frame,
+                                &mut moved_buf,
+                            );
+                            (moved_session, moved_buf, r)
+                        })
+                        .await
+                        .map_err(|e| {
+                            OxideMqError::Storage(format!("Blocking S3 RPC join error: {}", e))
+                        })?;
+                    session = returned_session;
+                    write_buf = returned_buf;
+                    res
                 } else {
                     self.handle_connection_frame_into(&mut session, frame, &mut write_buf)
                 };

@@ -531,9 +531,10 @@ impl FileWal {
             let all_uploaded = seg.max_stream_offsets.iter().all(|(sid, &max_off)| {
                 match stream_uploaded_offsets.get(sid) {
                     Some(&uploaded_off) => uploaded_off > max_off,
-                    // If stream_id is not present in active partitions (e.g. topic deleted),
-                    // do not block purging obsolete segments indefinitely.
-                    None => !stream_uploaded_offsets.is_empty(),
+                    // If stream_id is not present in active partitions (e.g. topic deleted
+                    // or partition migrated off this broker in multi-broker mode), do not
+                    // block purging obsolete closed segments even when active map is empty.
+                    None => true,
                 }
             });
 

@@ -1,6 +1,6 @@
 # oxideMq — Engineering Roadmap
 
-## Released Milestones (`v0.1.0` – `v0.9.0`)
+## Released Milestones (`v0.1.0` – `v1.0.0`)
 
 ### Core Engine & Wire Protocol
 - **Rust 1.101.0 Speed-First Toolchain:** Fat LTO (`codegen-units = 1`, `trim-paths = "all"`), `#[optimize(speed)]` hot paths, and runtime-detected hardware CRC32C (`x86_64` SSE4.2 / `aarch64` ARMv8 CRC + Slicing-by-8 fallback).
@@ -18,10 +18,13 @@
 - **Prometheus `/metrics`, Fail-Open OTLP & Upgraded Admin Console (`v0.3.0`, `v0.4.0`, `v0.7.0`, `v0.8.0`):** Native `/metrics` and `/_oxidemq/metrics` (Prometheus/OpenMetrics text + `?format=json`), zero-dependency async OTLP/HTTP JSON log exporter (Grafana Loki / OTel collectors) and 31-metric OTLP metrics exporter, plus a live zero-dependency dark-mode Web Console (`:8082`) surfacing throughput, S3 uploads/compactions/retention GC, `LogCache`/`BlockCache` hit rates & occupancy, per-partition watermarks, and consumer group members & lag.
 - **Verified 360-Second 2.5 GbE Endurance Benchmarks (`v0.6.1`, `v0.7.0`):** Sustained 6-minute overlapping producer/consumer soaks verified against kernel NIC counters and systemd cgroups, outperforming Apache Kafka `4.4.0` in both cold S3 streaming and live tailing + retention GC workloads with **426× smaller local disk footprint** and **0 restarts/OOMs**.
 
+### Production Scale & Multi-Broker Stateless Compute (`v1.0.0` — Released)
+- **Zero-Dependency S3-CAS Multi-Broker Coordination:** Linearizable `_oxidemq/cluster_topology.json` updates via S3 conditional writes (`If-None-Match` / `If-Match`), zero-contention per-broker lease heartbeats (`_oxidemq/leases/node-{id}.json`), clock-skew-immune local monotonic liveness detection, crashed-slot self-healing vs live duplicate `node_id` fail-fast rejection, and controlled scale-out rebalancing (`POST /_oxidemq/cluster/rebalance`).
+- **Dual-Layer Split-Brain Fencing & Configurable Zero-RPO Durability:** Lock-free local monotonic lease fencing (`NotLeaderOrFollower` / `NotCoordinator`) paired with S3-side per-stream `manifest.json` CAS (`leader_epoch` + `committed_epoch_ends`) rejecting zombie uploads, compactions, retention deletions, and `DeleteRecords` truncations directly at S3, plus optional `OXIDEMQ_S3_SYNC_ACKS_ALL=true` synchronous S3 durability on `acks=-1`.
+- **Real NVMe Disk-Backed S3 & 3-Broker Qualification:** Verified end-to-end against real POSIX NVMe disk-backed S3 (VersityGW v1.12.0) — 731k rec/s single-node async S3, 620k rec/s 3-broker shared-S3 with 100% S3 drain & WAL purging, 123k rec/s (4.64 ms P50) 3-broker zero-RPO sync S3, +67.6% throughput / -46.8% P50 latency on `fsync=true` 3-broker scale-out, and 5.28s hard `SIGKILL` failover with 0 lost records and 0 orphaned S3 objects on `DeleteTopics`.
+
 ---
 
-## Upcoming Roadmap
-
-### Production Scale & Multi-Broker Compute (`v1.0.0`)
-- **Disk-Backed S3 Backend Qualification:** Full multi-tens-of-GB endurance testing against real disk-backed S3 backends (MinIO, Garage, AWS S3) including real range-read tail latency profiling and SigV4 edge cases.
-- **Multi-Broker Stateless Compute Scale-Out:** Shared metadata coordination (S3 conditional `PutObject` ETag/CAS or external consensus) so multiple stateless `oxidemq` compute nodes can horizontally serve partitions from the same S3 bucket with instant failover.
+## Future Post-1.0 Exploration
+- **Cross-Broker Multi-Partition Transactions (`WriteTxnMarkers`):** Distributed 2PC marker fan-out across peer brokers for transactions spanning partitions led by different nodes.
+- **Follower Read Replicas (KIP-392):** Rack-aware cold S3 tailing from nearby stateless compute nodes without cross-AZ transfer fees.

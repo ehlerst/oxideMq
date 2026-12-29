@@ -1573,6 +1573,26 @@ impl GroupCoordinator {
         }
     }
 
+    /// Evicts in-memory Classic & KIP-848 consumer group state (including cached offsets)
+    /// for any `group_id` for which `is_owned(group_id)` returns `false`.
+    /// Prevents stale offset resurrection when group coordination moves A -> B -> A.
+    pub fn evict_groups_not_owned_by<F: Fn(&str) -> bool>(&self, is_owned: F) -> usize {
+        let mut evicted = 0usize;
+        {
+            let mut groups = self.groups.write();
+            let before = groups.len();
+            groups.retain(|gid, _| is_owned(gid));
+            evicted += before.saturating_sub(groups.len());
+        }
+        {
+            let mut k_groups = self.kip848_groups.write();
+            let before = k_groups.len();
+            k_groups.retain(|gid, _| is_owned(gid));
+            evicted += before.saturating_sub(k_groups.len());
+        }
+        evicted
+    }
+
     pub fn group_count(&self) -> usize {
         self.groups.read().len() + self.kip848_groups.read().len()
     }
