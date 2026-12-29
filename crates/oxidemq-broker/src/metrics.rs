@@ -20,6 +20,7 @@ pub struct BrokerMetricsSnapshot {
     pub fetch_bytes_total: u64,
     pub fetch_errors_total: u64,
     pub fetch_long_polls_total: u64,
+    pub fetch_incremental_requests_total: u64,
     pub connections_active: i64,
     pub connections_total: u64,
     pub s3_uploads_total: u64,
@@ -43,6 +44,7 @@ pub struct BrokerMetrics {
     fetch_bytes_total: AtomicU64,
     fetch_errors_total: AtomicU64,
     fetch_long_polls_total: AtomicU64,
+    fetch_incremental_requests_total: AtomicU64,
     connections_active: AtomicI64,
     connections_total: AtomicU64,
     s3_uploads_total: AtomicU64,
@@ -111,6 +113,12 @@ impl BrokerMetrics {
     }
 
     #[inline(always)]
+    pub fn record_fetch_incremental(&self) {
+        self.fetch_incremental_requests_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
     pub fn record_s3_upload(&self, bytes: u64) {
         self.s3_uploads_total.fetch_add(1, Ordering::Relaxed);
         if bytes > 0 {
@@ -172,6 +180,9 @@ impl BrokerMetrics {
             fetch_bytes_total: self.fetch_bytes_total.load(Ordering::Relaxed),
             fetch_errors_total: self.fetch_errors_total.load(Ordering::Relaxed),
             fetch_long_polls_total: self.fetch_long_polls_total.load(Ordering::Relaxed),
+            fetch_incremental_requests_total: self
+                .fetch_incremental_requests_total
+                .load(Ordering::Relaxed),
             connections_active: self.connections_active.load(Ordering::Relaxed),
             connections_total: self.connections_total.load(Ordering::Relaxed),
             s3_uploads_total: self.s3_uploads_total.load(Ordering::Relaxed),

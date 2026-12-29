@@ -110,6 +110,7 @@ pub struct LiveMetricsReport {
     pub fetch_bytes_total: u64,
     pub fetch_errors_total: u64,
     pub fetch_long_polls_total: u64,
+    pub fetch_incremental_requests_total: u64,
     pub s3_uploads_total: u64,
     pub s3_upload_bytes_total: u64,
     pub s3_upload_errors_total: u64,
@@ -303,6 +304,7 @@ fn collect_live_metrics(
         fetch_bytes_total: snap.fetch_bytes_total,
         fetch_errors_total: snap.fetch_errors_total,
         fetch_long_polls_total: snap.fetch_long_polls_total,
+        fetch_incremental_requests_total: snap.fetch_incremental_requests_total,
         s3_uploads_total: snap.s3_uploads_total,
         s3_upload_bytes_total: snap.s3_upload_bytes_total,
         s3_upload_errors_total: snap.s3_upload_errors_total,
@@ -573,6 +575,13 @@ fn render_prometheus_metrics(
         "Total Fetch requests that entered async max_wait_ms long-polling",
         "counter",
         report.fetch_long_polls_total,
+    );
+    push_prom_metric(
+        &mut out,
+        "oxidemq_fetch_incremental_requests_total",
+        "Total KIP-227 incremental Fetch session requests processed",
+        "counter",
+        report.fetch_incremental_requests_total,
     );
 
     // S3Stream & WAL lifecycle counters

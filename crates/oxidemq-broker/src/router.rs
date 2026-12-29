@@ -939,6 +939,73 @@ impl ClusterState {
         snapshots
     }
 
+    /// Deterministic RFC 4122 v5-shaped non-zero 16-byte Topic UUID for `topic`.
+    /// Stable across broker restarts and stateless S3 recovery.
+    pub fn topic_id_for_name(&self, topic: &str) -> [u8; 16] {
+        // Two independent 64-bit FNV-1a + SplitMix64 rounds over cluster_id + NUL + topic.
+        let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+        for &b in self
+            .cluster_id
+            .as_bytes()
+            .iter()
+            .chain(std::iter::once(&0u8))
+            .chain(topic.as_bytes().iter())
+        {
+            h1 ^= b as u64;
+            h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+            h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (b as u64).wrapping_add(0x517c_c1b7);
+        }
+        let mix = |mut z: u64| -> u64 {
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let hi = mix(h1);
+        let lo = mix(h2 ^ hi.rotate_left(17));
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&hi.to_be_bytes());
+        out[8..].copy_from_slice(&lo.to_be_bytes());
+        // Set RFC 4122 version (5) and variant (10xx) bits -> guaranteed non-zero.
+        out[6] = (out[6] & 0x0f) | 0x50;
+        out[8] = (out[8] & 0x3f) | 0x80;
+        out
+    }
+
+    /// Resolves a 16-byte Topic UUID back to its topic name if known to this broker.
+    pub fn topic_name_for_id(&self, topic_id: &[u8; 16]) -> Option<String> {
+        if *topic_id == [0u8; 16] {
+            return None;
+        }
+        {
+            let topics = self.topics.read();
+            for name in topics.keys() {
+                if self.topic_id_for_name(name) == *topic_id {
+                    return Some(name.clone());
+                }
+            }
+        }
+        let partitions = self.partitions.read();
+        for name in partitions.keys() {
+            if self.topic_id_for_name(name) == *topic_id {
+                return Some(name.clone());
+            }
+        }
+        None
+    }
+
+    /// Returns the sorted list of provisioned partition indices for `topic` (if it exists).
+    pub fn topic_partition_indices(&self, topic: &str) -> Option<Vec<i32>> {
+        let partitions = self.partitions.read();
+        let topic_parts = partitions.get(topic)?;
+        let mut indices: Vec<i32> = topic_parts.iter_partitions().map(|(idx, _)| idx).collect();
+        if indices.is_empty() {
+            return None;
+        }
+        indices.sort_unstable();
+        Some(indices)
+    }
+
     /// Constructs standard Kafka `MetadataResponse` with default auto-creation enabled.
     pub fn build_metadata(&self, requested_topics: Option<&[String]>) -> MetadataResponse {
         self.build_metadata_with_auto_create(requested_topics, true)
@@ -948,6 +1015,16 @@ impl ClusterState {
     pub fn build_metadata_with_auto_create(
         &self,
         requested_topics: Option<&[String]>,
+        allow_auto_create: bool,
+    ) -> MetadataResponse {
+        self.build_metadata_for_request(requested_topics, &[], allow_auto_create)
+    }
+
+    /// Constructs a `MetadataResponse` supporting both topic names and v10+ Topic UUID lookups.
+    pub fn build_metadata_for_request(
+        &self,
+        requested_topics: Option<&[String]>,
+        requested_topic_ids: &[[u8; 16]],
         allow_auto_create: bool,
     ) -> MetadataResponse {
         let brokers = vec![BrokerMetadata {
@@ -984,6 +1061,19 @@ impl ClusterState {
         }
         drop(partitions);
 
+        let mut unknown_topic_ids: Vec<[u8; 16]> = Vec::new();
+        for tid in requested_topic_ids {
+            if let Some(name) = self.topic_name_for_id(tid) {
+                if let Some(indices) = self.topic_partition_indices(&name) {
+                    topic_map.insert(name, indices);
+                } else {
+                    unknown_topic_ids.push(*tid);
+                }
+            } else {
+                unknown_topic_ids.push(*tid);
+            }
+        }
+
         let mut not_found_topics = Vec::new();
         if let Some(req_t) = requested_topics {
             for t in req_t {
@@ -1013,9 +1103,11 @@ impl ClusterState {
                 });
             }
 
+            let topic_id = self.topic_id_for_name(&topic_name);
             topics.push(TopicMetadata {
                 error_code: KafkaErrorCode::None,
                 name: topic_name,
+                topic_id,
                 is_internal: false,
                 partitions: part_metas,
             });
@@ -1025,6 +1117,17 @@ impl ClusterState {
             topics.push(TopicMetadata {
                 error_code: KafkaErrorCode::UnknownTopicOrPartition,
                 name: nf_topic,
+                topic_id: [0u8; 16],
+                is_internal: false,
+                partitions: Vec::new(),
+            });
+        }
+
+        for unknown_tid in unknown_topic_ids {
+            topics.push(TopicMetadata {
+                error_code: KafkaErrorCode::UnknownTopicId,
+                name: String::new(),
+                topic_id: unknown_tid,
                 is_internal: false,
                 partitions: Vec::new(),
             });

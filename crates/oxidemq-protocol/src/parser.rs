@@ -93,6 +93,37 @@ impl KafkaDecoder {
         // Zigzag decode
         Ok(((uval >> 1) as i64) ^ (-((uval & 1) as i64)))
     }
+
+    pub fn read_uuid(src: &mut Bytes) -> Result<[u8; 16]> {
+        if src.len() < 16 {
+            return Err(OxideMqError::Protocol("Truncated UUID".into()));
+        }
+        let mut uuid = [0u8; 16];
+        src.copy_to_slice(&mut uuid);
+        Ok(uuid)
+    }
+
+    pub fn read_compact_array_len(src: &mut Bytes) -> Result<Option<usize>> {
+        let raw = Self::read_unsigned_varint(src)?;
+        if raw == 0 {
+            Ok(None)
+        } else {
+            Ok(Some((raw - 1) as usize))
+        }
+    }
+
+    pub fn skip_tagged_fields(src: &mut Bytes) -> Result<()> {
+        let count = Self::read_unsigned_varint(src)?;
+        for _ in 0..count {
+            let _tag = Self::read_unsigned_varint(src)?;
+            let len = Self::read_unsigned_varint(src)? as usize;
+            if src.len() < len {
+                return Err(OxideMqError::Protocol("Truncated tagged field body".into()));
+            }
+            src.advance(len);
+        }
+        Ok(())
+    }
 }
 
 /// Wire-level encoding helpers for Kafka types.
@@ -161,6 +192,22 @@ impl KafkaEncoder {
         // Zigzag encode
         let zigzag = ((value << 1) ^ (value >> 63)) as u64;
         Self::write_unsigned_varint(dst, zigzag);
+    }
+
+    pub fn write_uuid(dst: &mut BytesMut, uuid: &[u8; 16]) {
+        dst.put_slice(uuid);
+    }
+
+    pub fn write_compact_array_len(dst: &mut BytesMut, len: Option<usize>) {
+        match len {
+            Some(n) => Self::write_unsigned_varint(dst, (n + 1) as u64),
+            None => Self::write_unsigned_varint(dst, 0),
+        }
+    }
+
+    #[inline]
+    pub fn write_empty_tagged_fields(dst: &mut BytesMut) {
+        dst.put_u8(0);
     }
 }
 

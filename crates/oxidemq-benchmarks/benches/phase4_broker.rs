@@ -112,6 +112,7 @@ fn bench_broker_fetch(c: &mut Criterion) {
                     partition_max_bytes: 65536,
                 }],
             }],
+            ..Default::default()
         };
         let mut fetch_body = BytesMut::new();
         fetch_req.encode(&mut fetch_body, 0);
@@ -136,6 +137,7 @@ fn bench_broker_metadata(c: &mut Criterion) {
     let req = MetadataRequest {
         topics: Some(vec!["orders".to_string(), "users".to_string()]),
         allow_auto_topic_creation: true,
+        ..Default::default()
     };
     let mut body_buf = BytesMut::new();
     req.encode(&mut body_buf, 0);

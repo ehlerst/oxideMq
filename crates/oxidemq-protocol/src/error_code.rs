@@ -53,8 +53,15 @@ pub enum KafkaErrorCode {
     SaslAuthenticationFailed = 58,
     NonEmptyGroup = 68,
     GroupIdNotFound = 69,
+    FetchSessionIdNotFound = 70,
+    InvalidFetchSessionEpoch = 71,
     MemberIdRequired = 79,
     InvalidRecord = 87,
+    UnknownTopicId = 100,
+    FencedMemberEpoch = 110,
+    UnreleasedInstanceId = 111,
+    UnsupportedAssignor = 112,
+    StaleMemberEpoch = 113,
     UnknownServer = -1,
 }
 
@@ -115,8 +122,15 @@ impl KafkaErrorCode {
             58 => Self::SaslAuthenticationFailed,
             68 => Self::NonEmptyGroup,
             69 => Self::GroupIdNotFound,
+            70 => Self::FetchSessionIdNotFound,
+            71 => Self::InvalidFetchSessionEpoch,
             79 => Self::MemberIdRequired,
             87 => Self::InvalidRecord,
+            100 => Self::UnknownTopicId,
+            110 => Self::FencedMemberEpoch,
+            111 => Self::UnreleasedInstanceId,
+            112 => Self::UnsupportedAssignor,
+            113 => Self::StaleMemberEpoch,
             _ => Self::UnknownServer,
         }
     }
@@ -179,8 +193,15 @@ mod tests {
             (KafkaErrorCode::SaslAuthenticationFailed, 58),
             (KafkaErrorCode::NonEmptyGroup, 68),
             (KafkaErrorCode::GroupIdNotFound, 69),
+            (KafkaErrorCode::FetchSessionIdNotFound, 70),
+            (KafkaErrorCode::InvalidFetchSessionEpoch, 71),
             (KafkaErrorCode::MemberIdRequired, 79),
             (KafkaErrorCode::InvalidRecord, 87),
+            (KafkaErrorCode::UnknownTopicId, 100),
+            (KafkaErrorCode::FencedMemberEpoch, 110),
+            (KafkaErrorCode::UnreleasedInstanceId, 111),
+            (KafkaErrorCode::UnsupportedAssignor, 112),
+            (KafkaErrorCode::StaleMemberEpoch, 113),
             (KafkaErrorCode::UnknownServer, -1),
         ];
 

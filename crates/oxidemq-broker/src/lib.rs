@@ -6,6 +6,7 @@
 pub mod acl;
 pub mod chaos;
 pub mod coordinator;
+pub mod fetch_session;
 pub mod handler;
 pub mod metrics;
 pub mod partition;
@@ -19,6 +20,7 @@ pub use acl::{AclAuthorizer, AclBinding};
 
 pub use chaos::{ChaosEngine, ChaosRule, FaultTarget};
 pub use coordinator::{ConsumerGroup, GroupCoordinator, GroupMember, GroupState};
+pub use fetch_session::{FetchPartitionOutcome, FetchSessionCache, PreparedFetchSession};
 pub use handler::BrokerEngine;
 pub use metrics::{BrokerMetrics, BrokerMetricsSnapshot, ConnectionGuard};
 pub use partition::Partition;

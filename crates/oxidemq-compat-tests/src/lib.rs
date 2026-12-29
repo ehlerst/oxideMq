@@ -131,6 +131,7 @@ mod tests {
                     partition_max_bytes: 10 * 1024 * 1024,
                 }],
             }],
+            ..Default::default()
         };
 
         let mut fetch_body = BytesMut::new();
@@ -301,6 +302,7 @@ mod tests {
         let meta_req = MetadataRequest {
             topics: Some(vec!["tcp-telemetry".to_string()]),
             allow_auto_topic_creation: true,
+            ..Default::default()
         };
         meta_req.encode(&mut meta_req_buf, 0);
 
@@ -385,6 +387,7 @@ mod tests {
             let meta_req = MetadataRequest {
                 topics: Some(vec!["secret-topic".to_string()]),
                 allow_auto_topic_creation: true,
+                ..Default::default()
             };
             meta_req.encode(&mut meta_req_buf, 0);
 
@@ -475,6 +478,7 @@ mod tests {
             let meta_req = MetadataRequest {
                 topics: Some(vec!["authenticated-topic".to_string()]),
                 allow_auto_topic_creation: true,
+                ..Default::default()
             };
             meta_req.encode(&mut meta_buf, 0);
             let mut m_frame = BytesMut::new();
@@ -863,6 +867,7 @@ mod tests {
                     partition_max_bytes: 1024,
                 }],
             }],
+            ..Default::default()
         };
         fetch_req.encode(&mut fetch_buf, 0);
         let mut fetch_frame = BytesMut::new();
@@ -1099,6 +1104,7 @@ mod tests {
         let meta_req = MetadataRequest {
             topics: Some(vec!["telemetry-events".into()]),
             allow_auto_topic_creation: false,
+            ..Default::default()
         };
         meta_req.encode(&mut meta_buf, 1);
         let mut meta_frame = BytesMut::new();
@@ -1195,6 +1201,7 @@ mod tests {
                     partition_max_bytes: 65536,
                 }],
             }],
+            ..Default::default()
         };
         fetch_req.encode(&mut fetch_buf, 0);
         let mut fetch_frame = BytesMut::new();
@@ -1243,11 +1250,11 @@ mod tests {
         assert_eq!(del_resp.responses[0].name, "telemetry-events");
         assert_eq!(del_resp.responses[0].error_code, KafkaErrorCode::None);
 
-        // 8. Metadata query without auto-create -> UnknownTopicOrPartition
-        let meta_hdr2 = RequestHeader::new(ApiKey::Metadata, 1, 8, Some("topic-mgr"));
+        // 8. Metadata query without auto-create (v4+ carries allow_auto_topic_creation) -> UnknownTopicOrPartition
+        let meta_hdr2 = RequestHeader::new(ApiKey::Metadata, 4, 8, Some("topic-mgr"));
         let mut meta_buf2 = BytesMut::new();
         meta_hdr2.encode(&mut meta_buf2);
-        meta_req.encode(&mut meta_buf2, 1);
+        meta_req.encode(&mut meta_buf2, 4);
         let mut meta_frame2 = BytesMut::new();
         meta_frame2.put_i32(meta_buf2.len() as i32);
         meta_frame2.put_slice(&meta_buf2);
@@ -1259,7 +1266,7 @@ mod tests {
         stream.read_exact(&mut meta2_resp_buf).await.unwrap();
         let mut meta2_bytes = Bytes::from(meta2_resp_buf);
         let _ = ResponseHeader::decode(&mut meta2_bytes).unwrap();
-        let meta2_resp = MetadataResponse::decode(&mut meta2_bytes, 1).unwrap();
+        let meta2_resp = MetadataResponse::decode(&mut meta2_bytes, 4).unwrap();
         assert_eq!(meta2_resp.topics.len(), 1);
         assert_eq!(meta2_resp.topics[0].name, "telemetry-events");
         assert_eq!(
@@ -1714,6 +1721,7 @@ mod tests {
         let meta_req = MetadataRequest {
             topics: Some(vec!["scalable-stream".into()]),
             allow_auto_topic_creation: false,
+            ..Default::default()
         };
         meta_req.encode(&mut meta_buf, 0);
         let mut meta_frame = BytesMut::new();
@@ -2101,6 +2109,7 @@ mod tests {
                     partition_max_bytes: 65536,
                 }],
             }],
+            ..Default::default()
         };
         fetch_req.encode(&mut fetch_buf, 0);
         let mut fetch_frame = BytesMut::new();
